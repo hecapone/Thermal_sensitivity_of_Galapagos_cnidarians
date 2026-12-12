@@ -1,0 +1,9 @@
+"temperature_range","term","pct_change","pct_lower","pct_upper"
+"20–32°C","SpeciesPdarw:sat_start_centered10",-7.74792316425628,-17.6880811000259,3.3926288469827
+"20–32°C","SpeciesMplan:sat_start_centered10",3.96324305730964,-3.19484830660359,11.6506272437414
+"20–32°C","SpeciesBgran:sat_start_centered10",26.5590166092356,11.6928747213867,43.4038180595762
+"20–32°C","SpeciesTcocc:sat_start_centered10",0.337485295796514,-8.78438215219737,10.3715700559354
+"Full range","SpeciesPdarw:sat_start_centered10",-7.19981712508964,-14.4342951041156,0.646327311808625
+"Full range","SpeciesMplan:sat_start_centered10",5.51256033242098,-1.63299842025405,13.1771855308343
+"Full range","SpeciesBgran:sat_start_centered10",24.3772243980802,9.6006727271289,41.1459762430935
+"Full range","SpeciesTcocc:sat_start_centered10",3.27513888464992,-1.1148041467604,7.85997054071981
