@@ -398,12 +398,23 @@ Publication year, volume, page numbers, and DOI will be added upon publication.
 Repository:
 https://github.com/hecapone/Thermal_sensitivity_of_Galapagos_cnidarians
 
-## Licensing
+## License
 
-- **Analytical code:** License to be confirmed.
-- **Research data:** License to be confirmed.
+The original analytical code in this repository is licensed under the
+[MIT License](LICENSE-CODE).
 
-Separate licensing terms will be documented before the final repository release.
+The research data, statistical outputs, original analytical figures,
+and repository documentation are licensed under the
+[Creative Commons Attribution 4.0 International License (CC BY 4.0)](LICENSE-DATA).
+
+Third-party software and externally sourced materials, including separately
+licensed species illustrations, remain subject to their respective licenses.
+
+See [LICENSE](LICENSE) for additional information on the scope of these
+licenses.
+
+Users are requested to cite the associated manuscript and research
+repository using the information provided in [CITATION.cff](CITATION.cff).
 
 ## Contact
 
