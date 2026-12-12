@@ -5,7 +5,7 @@ author: "Haley E. Capone"
 date: "2026"
 params:
   reconstruct_oxygen: false
-  raw_dir: "Cni_respfiles_clean"
+  raw_dir: "Dark_resp_files"
 output: 
   html_document:
     toc: true
@@ -1780,7 +1780,8 @@ raw_dir <- normalizePath(params$raw_dir, mustWork = TRUE)
 files <- list.files(
   raw_dir,
   pattern = "\\.csv$",
-  full.names = TRUE
+  full.names = TRUE,
+  recursive = TRUE
 )
 
 # Separate biological and blank incubations
