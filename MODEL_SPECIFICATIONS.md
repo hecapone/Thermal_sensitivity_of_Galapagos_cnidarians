@@ -1,6 +1,6 @@
 # Model location and specification table (MLast)
 
-Companion to README.md and DATA_DICTIONARY.md. Chunk names refer to the final R Markdown file supplied in the documentation ZIP. The primary input is `Output/Photo.R_full.csv`; oxygen analyses additionally use `Output/Oxygen_saturation_QC.csv` and incubation metadata. This is a source-code documentation audit, not a new model fit.
+Companion to README.md and DATA_DICTIONARY.md. Chunk names refer to the R Markdown file in the repository root. The primary input is `Output/Photo.R_full.csv`; oxygen analyses additionally use `Output/Oxygen_saturation_QC.csv` and incubation metadata. This is a source-code documentation audit, not a new model fit.
 
 | Analysis | Response and predictors / specification | Scope and inference | Rmd chunk(s) | Manuscript output |
 |---|---|---|---|---|
