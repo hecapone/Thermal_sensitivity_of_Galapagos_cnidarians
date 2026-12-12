@@ -1,6 +1,6 @@
 # Data dictionary
 
-Companion to README.md and MODEL_SPECIFICATIONS.md. Paths follow the proposed repository layout. This document describes the supplied files, not a newly processed dataset.
+Companion to README.md and MODEL_SPECIFICATIONS.md. Paths follow the current repository layout. This document describes the supplied files, not a newly processed dataset.
 
 ## Conventions
 
@@ -12,8 +12,8 @@ Species codes: `Pdarw` = *Pacifigorgia darwinii*; `Mplan` = *Muricea plantaginea
 |---|---:|---:|
 | `Cnidarians_metadata.csv` | 289 | 13 |
 | `temperature_logger_2023.csv` | 5616 | 5 |
-| `Raw_examples/MplanBk_5_28C.csv` | 1350 | 55 |
-| `Raw_examples/Bgran_1_20C.csv` | 3317 | 55 |
+| `Dark_resp_files/Muricea/Muricea_datafiles/MplanBk_5_28C.csv` | 1350 | 55 |
+| `Dark_resp_files/Bunodosoma/Bunodosoma_datafiles/Bgran_1_20C.csv` | 3317 | 55 |
 | `Output/Oxygen_saturation_thresholds.csv` | 7 | 5 |
 | `Output/Oxygen_respiration_joined.csv` | 260 | 33 |
 | `Output/Oxygen_relative_depletion_by_species.csv` | 4 | 6 |
@@ -42,8 +42,7 @@ Species codes: `Pdarw` = *Pacifigorgia darwinii*; `Mplan` = *Muricea plantaginea
 | `Output/Oxygen_saturation_by_species.csv` | 4 | 14 |
 | `Output/Table_S1_individual_E_Q10.csv` | 36 | 7 |
 | `Output/Photo.R_full.csv` | 260 | 25 |
-| `Historical_processing/AFDW_vols.csv` | 40 | 7 |
-| `Historical_processing/Photo.R.csv` | 289 | 5 |
+| `AFDW_vols.csv` | 40 | 7 |
 
 ## Column definitions and observed summaries
 
@@ -79,7 +78,7 @@ Two independent logger series arranged side by side, not a keyed paired dataset.
 | `Date.1` | object | Timestamp for Cerro Tijeretas logger | date/time | 0 | 5616 distinct; e.g. 2/2/23 0:04; 2/2/23 0:14 |
 | `Cerro_Tijeretas` | float64 | Temperature at named logger site | °C | 0 | 21.3–28.7; mean 25.3903 |
 
-### `Raw_examples/MplanBk_5_28C.csv`
+### `Dark_resp_files/Muricea/Muricea_datafiles/MplanBk_5_28C.csv`
 
 Representative instrument export; first line is software metadata, second line is header.
 
@@ -141,7 +140,7 @@ Representative instrument export; first line is software metadata, second line i
 | `Battery_Voltage` | object | Instrument export field; not used in final oxygen calculation; exact manufacturer definition not verified | — | 2 | no battery |
 | `Battery_Voltage_Unit` | object | Instrument unit label for Battery_Voltage | — | 2 | V |
 
-### `Raw_examples/Bgran_1_20C.csv`
+### `Dark_resp_files/Bunodosoma/Bunodosoma_datafiles/Bgran_1_20C.csv`
 
 Representative instrument export; first line is software metadata, second line is header.
 
@@ -681,7 +680,7 @@ Q10 missing for individual lacking the 20°C endpoint; not imputed.
 
 ### `Output/Photo.R_full.csv`
 
-One row per biological incubation. Volume is L. Historical Start.time and Stop.Time contain date components inconsistent with recording Date; use metadata for timing. All three previously supplied versions match the first 25 columns of the joined export after renaming its index X. The historical disabled code would export a narrower schema; this supplied dataset is the reference input.
+One row per biological incubation. Volume is L. Historical Start.time and Stop.Time contain date components inconsistent with recording Date; use metadata for timing. The processed dataset is retained as the reference analytical input. The historical disabled code would export a narrower schema.
 
 | Column | Observed type | Definition | Units | Missing | Observed summary |
 |---|---|---|---|---:|---|
@@ -711,9 +710,9 @@ One row per biological incubation. Volume is L. Historical Start.time and Stop.T
 | `log.rate` | float64 | Natural log of mass-normalized respiration | — | 0 | 2.00848–4.18893; mean 3.21603 |
 | `rate.type` | object | Rate type (R = dark respiration) | — | 0 | R |
 
-### `Historical_processing/AFDW_vols.csv`
+### `AFDW_vols.csv`
 
-Specimen-level historical mass and volume measurements; not read by the active Rmd. Retain original header `Blank ` (trailing space). Exact weighing and displacement protocol not verified.
+Specimen-level historical mass and volume measurements; not read by the active Rmd. AFDW = Pre.Dry.Burn − Post.Burn (g), verified for all 40 rows. Initial specimen volume is distinct from incubation chamber volume. Retain original header `Blank ` (trailing space). Exact weighing and displacement protocol not verified.
 
 | Column | Observed type | Definition | Units | Missing | Observed summary |
 |---|---|---|---|---:|---|
@@ -725,18 +724,6 @@ Specimen-level historical mass and volume measurements; not read by the active R
 | `Post.Burn` | float64 | Post-burn mass (historical label) | g | 0 | 0–44.268; mean 6.52548 |
 | `AFDW` | float64 | Ash-free dry weight | g | 0 | 0–3.909; mean 1.00885 |
 
-### `Historical_processing/Photo.R.csv`
-
-Historical slope estimates for biological and blank recordings. The disabled extraction writes Output/Photo.R.csv; the archived copy is not required for the default workflow.
-
-| Column | Observed type | Definition | Units | Missing | Observed summary |
-|---|---|---|---|---:|---|
-| `Unnamed: 0` | int64 | Legacy exported row index | — | 0 | 1–289; mean 145 |
-| `ID` | object | Incubation identifier | — | 0 | 289 distinct; e.g. Bgran_1_20C; Bgran_1_24C |
-| `Intercept` | float64 | Fitted oxygen concentration intercept | µmol/L | 0 | 35.4556–243.03; mean 158.896 |
-| `umol.L.sec` | float64 | Signed oxygen concentration slope | µmol/L/s | 0 | -0.039924–0.00160997; mean -0.0129051 |
-| `Temp.C` | float64 | Mean measured temperature | °C | 0 | 19.8835–38.2323; mean 29.4944 |
-
 ## Instrument and provenance limitations
 
-The two representative PreSens files contain duplicate `O2_Unit` headers; the second is shown as `O2_Unit.1` by the CSV parser. The Rmd uses the first for measurement units. Manufacturer-specific calibration and electronics fields are retained without invented definitions. The examples are not a full audit of all 289 recordings. Historical species-organized files and rate-estimation files were not supplied in this ZIP. `Oxygen_diagnostic_models.rds` is a serialized list of four fitted models, not a CSV; its structure is documented in the Rmd, but its binary contents were not inspected here.
+The two representative PreSens files contain duplicate `O2_Unit` headers; the second is shown as `O2_Unit.1` by the CSV parser. The Rmd uses the first for measurement units. Manufacturer-specific calibration and electronics fields are retained without invented definitions. The examples are not a full audit of all 289 recordings. The repository contains 289 species-organized raw CSV recordings and 289 historical rate-estimation PDFs. The column summaries above describe two representative recordings, not every recording. `Oxygen_diagnostic_models.rds` is a serialized list of four fitted models, not a CSV; its structure is documented in the Rmd, but its binary contents were not inspected here.
