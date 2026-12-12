@@ -1,0 +1,3150 @@
+---
+title: "Capone et al. — Steep thermal sensitivity coexists with sustained respiration under acute warming in Galápagos octocorals"
+subtitle: "Complete analysis pipeline: data processing, analyses, and figures"
+author: "Haley E. Capone"
+date: "2026"
+params:
+  reconstruct_oxygen: false
+  raw_dir: "Cni_respfiles_clean"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE,
+                      fig.width = 8, fig.height = 5.5)
+```
+
+# Overview
+
+This script accompanies the manuscript:
+
+> **"Steep thermal sensitivity coexists with sustained respiration under acute warming in Galápagos octocorals"**
+> Capone HE, Silva IN, Brandt ME, Bruno JF
+> Submitted to *Marine Ecology Progress Series* (MEPS-2025-12-043)
+
+Run from the repository root. By default, use the processed respiration and oxygen QC CSVs in `Output/`. To reconstruct oxygen saturation from raw PreSens recordings, set `reconstruct_oxygen: true` and specify `raw_dir` in the YAML parameters. The historical raw-to-rate processing is disabled by default.
+
+The pipeline proceeds in six parts:
+
+1. **Data processing** — Raw O₂ timeseries → respiration rates (via LoLinR)
+2. **Primary analyses** — Q₁₀, Arrhenius activation energy (E), rate-by-temperature ANOVAs, ANOVA assumption diagnostics, site temperature comparison
+3. **Supplementary analyses** — TPC model selection (peaked vs. monotonic, 5 candidate models)
+4. **Figures** — All three plots are generated in R; species illustrations in the submitted Figure 1 are added separately.
+5. **Table export** — Main Tables 1–2 and supplementary Tables S1–S4
+6. **Oxygen quality control** — Saturation reconstruction, incubation duration, relative oxygen depletion, exploratory mixed models and Table S5
+
+```{r packages}
+
+# packages
+library(tidyverse)
+library(ggplot2)
+library(cowplot)
+library(minpack.lm)
+library(ggtext)
+library(car)
+library(lme4)
+if (params$reconstruct_oxygen) stopifnot(requireNamespace("gsw", quietly = TRUE))
+
+# For raw data processing (Part 1 only):
+# library(LoLinR)
+# library(Rmisc)
+# library(stringr)
+```
+
+```{r constants}
+# Boltzmann constant (eV/K)
+k_B <- 8.617e-5
+
+# Species order and aesthetics (used throughout)
+sp_order  <- c("Pdarw", "Mplan", "Bgran", "Tcocc")
+sp_colors <- c("Pdarw" = "#E8706A", "Mplan" = "#9B7BCA",
+               "Bgran" = "#D4C98E", "Tcocc" = "#E88A28")
+sp_names  <- c("Pdarw" = "P. darwinii", "Mplan" = "M. plantaginea",
+               "Bgran" = "B. grande", "Tcocc" = "T. coccinea")
+```
+
+
+---
+
+# Part 1: Data processing (raw O₂ → rates)
+
+This section processes raw PreSens O₂ timeseries files into per-replicate
+respiration rates using LoLinR (Olito et al. 2017). The output is
+`Photo.R_full.csv`, which is the input for all subsequent analyses.
+
+**Note:** This historical raw-to-rate section is retained but disabled by default; it has not been independently rerun. Part 2 uses `Output/Photo.R_full.csv`. The legacy rate column `umol.cm2.hr` is mass-normalized (µmol O₂ g⁻¹ h⁻¹).
+
+```{r set-working-directory}
+dir.create("Output", showWarnings = FALSE)
+dir.create("Figures", showWarnings = FALSE)
+```
+
+## 1.1 Load metadata
+
+```{r load-metadata, eval=FALSE}
+Sample.Info <- read.csv(file = "Cnidarians_metadata.csv", header = TRUE)
+
+# Convert time columns
+Sample.Info$Start.time <- as.POSIXct(Sample.Info$Start.time,
+                                      format = "%H:%M:%S", tz = "")
+Sample.Info$Stop.Time  <- as.POSIXct(Sample.Info$Stop.Time,
+                                      format = "%H:%M:%S", tz = "")
+```
+
+## 1.2 LoLinR slope extraction
+
+This loop reads each raw O₂ CSV, thins the data, and extracts the
+best-fit linear slope using the LoLinR package.
+
+```{r lolinr-extraction, eval=FALSE}
+# List all raw O2 files
+library(LoLinR)
+library(Rmisc)
+path.p <- normalizePath(params$raw_dir, mustWork = TRUE)
+file.names      <- basename(list.files(path = path.p, pattern = "csv$",
+                                        recursive = TRUE))
+file.names.full <- list.files(path = path.p, pattern = "csv$",
+                               recursive = TRUE)
+
+# Initialize output dataframe
+Photo.R <- data.frame(matrix(NA, nrow = length(file.names), ncol = 4))
+colnames(Photo.R) <- c("ID", "Intercept", "umol.L.sec", "Temp.C")
+
+# Extract slopes
+for (i in 1:length(file.names.full)) {
+  
+  FRow <- which(Sample.Info$ID == strsplit(file.names[i], '.csv'))
+  
+  Photo.Data1 <- read.csv(file.path(path.p, file.names.full[i]),
+                            skip = 1, header = TRUE)
+  Photo.Data1 <- Photo.Data1[, c("Time", "Value", "Temp")]
+  Photo.Data1$Time <- as.POSIXct(Photo.Data1$Time,
+                                   format = "%H:%M:%S", tz = "")
+  Photo.Data1 <- na.omit(Photo.Data1)
+  
+  # Trim start/end noise
+  n <- nrow(Photo.Data1)
+  Photo.Data1 <- Photo.Data1[15:(n - 3), ]
+  n <- nrow(Photo.Data1)
+  Photo.Data1$sec <- 1:n
+  
+  rename <- sub(".csv", "", file.names[i])
+  
+  # Thin data for LoLinR
+  Photo.Data.orig <- Photo.Data1
+  Photo.Data1 <- thinData(Photo.Data1, by = 15)$newData1
+  Photo.Data1$sec <- as.numeric(rownames(Photo.Data1))
+  Photo.Data1$Temp <- NA
+  Photo.Data1$Temp <- thinData(Photo.Data.orig,
+                                 xy = c(1, 3), by = 15)$newData1[, 2]
+  
+  # LoLinR regression
+  Regs <- rankLocReg(xall = Photo.Data1$sec, yall = Photo.Data1$Value,
+                      alpha = 0.5, method = "pc", verbose = TRUE)
+  
+  Photo.R[i, 2:3] <- Regs$allRegs[1, c(4, 5)]
+  Photo.R[i, 1]   <- rename
+  Photo.R[i, 4]   <- mean(Photo.Data1$Temp, na.rm = TRUE)
+}
+
+write.csv(Photo.R, 'Output/Photo.R.csv')
+```
+
+## 1.3 Normalize rates
+
+```{r normalize-rates, eval=FALSE}
+Photo.R <- read.csv('Output/Photo.R.csv')
+Photo.R <- na.omit(Photo.R)
+
+# Join with metadata
+Photo.R_full <- left_join(Photo.R, Sample.Info, by = "ID")
+
+# Convert volume to liters
+Photo.R_full$Volume <- Photo.R_full$Volume / 1000
+
+# Calculate μmol s⁻¹ (accounts for chamber volume)
+Photo.R_full$umol.sec <- Photo.R_full$umol.L.sec * Photo.R_full$Volume
+
+# Factor conversion
+Photo.R_full <- Photo.R_full %>%
+  mutate_if(sapply(., is.character), as.factor)
+Photo.R_full$Blank <- as.factor(Photo.R_full$Blank)
+
+# Calculate and subtract blank rates
+photo.blnk <- aggregate(umol.sec ~ ID * Temp.Cat * Light_Dark * Run * Blank,
+                          data = Photo.R_full, mean)
+photo.blnk <- photo.blnk[photo.blnk$Blank == 1, ]
+photo.blnk$Blank <- NULL
+colnames(photo.blnk)[4] <- 'blank.rate'
+
+Photo.R_full.blnk <- left_join(Photo.R_full, photo.blnk)
+Photo.R_full.blnk$umol.sec.corr <- Photo.R_full.blnk$umol.sec -
+                                      Photo.R_full.blnk$blank.rate
+
+# Normalize to AFDW (μmol g⁻¹ h⁻¹)
+Photo.R_full.blnk$umol.cm2.hr <- (Photo.R_full.blnk$umol.sec.corr * 3600) /
+                                    Photo.R_full.blnk$AFDW
+Photo.R_full.blnk <- Photo.R_full.blnk[Photo.R_full.blnk$Blank == 0, ]
+
+# Assign rate type and individual ID
+Photo.R_full.blnk$rate.type <- ifelse(Photo.R_full.blnk$Light_Dark == 'Light',
+                                        "NP", "R")
+Photo.R_full.blnk$individual.ID <- str_split(Photo.R_full.blnk$ID,
+                                               ".{1}$", simplify = TRUE)[, 1]
+
+# Make respiration positive
+Photo.R_full.blnk$umol.cm2.hr <- -Photo.R_full.blnk$umol.cm2.hr
+
+# Extract dark respiration only
+Rdark <- subset(Photo.R_full.blnk, rate.type == "R") %>%
+  dplyr::select(Temp.Cat, ID, Species, umol.cm2.hr, Chamber.Channel,
+                Run, individual.ID)
+
+# Add mean temperature
+sumE <- summarySE(Photo.R_full.blnk,
+                   measurevar = "Temp.C",
+                   groupvars = c("Run", "individual.ID"))
+Rdark$Temp.C <- sumE$Temp.C
+
+# Log-transform (ln)
+Rdark$log.rate <- log(Rdark$umol.cm2.hr)
+
+# Save processed data
+write.csv(Rdark, 'Output/Photo.R_full.csv', row.names = FALSE)
+```
+
+
+---
+
+# Part 2: Primary analyses
+
+## 2.1 Load processed data
+
+```{r load-data}
+dat <- read.csv("Output/Photo.R_full.csv")
+dat$Species <- factor(dat$Species, levels = sp_order)
+
+cat(sprintf("Loaded %d rows, %d individuals, %d species\n",
+            nrow(dat), length(unique(dat$individual.ID)),
+            length(unique(dat$Species))))
+cat(sprintf("Rate column range: %.2f to %.2f μmol O₂ g⁻¹ h⁻¹\n",
+            min(dat$umol.cm2.hr), max(dat$umol.cm2.hr)))
+cat(sprintf("log.rate = ln(umol.cm2.hr)? %s\n",
+            all.equal(log(dat$umol.cm2.hr), dat$log.rate, tolerance = 1e-6)))
+```
+
+
+## 2.2 Q₁₀ analysis (20–32°C)
+
+Q₁₀ calculated from species mean untransformed rates at 20°C and 32°C.
+Species-level Q₁₀ values were used as descriptive summaries of thermal
+sensitivity, whereas replicate-level E estimates (Section 2.3) were used
+for inferential comparisons among species; individual Q₁₀ estimates are
+provided in Table S1.
+
+```{r q10-species}
+q10_species <- dat %>%
+  filter(Temp.Cat %in% c(20, 32)) %>%
+  group_by(Species, Temp.Cat) %>%
+  summarise(mean_rate = mean(umol.cm2.hr), .groups = "drop") %>%
+  pivot_wider(names_from = Temp.Cat, values_from = mean_rate,
+              names_prefix = "T") %>%
+  mutate(Q10 = (T32 / T20)^(10 / 12))
+
+cat("Species-mean Q10 (20–32°C):\n")
+print(as.data.frame(q10_species))
+```
+
+```{r q10-individual}
+q10_ind <- dat %>%
+  filter(Temp.Cat %in% c(20, 32)) %>%
+  select(individual.ID, Species, Temp.Cat, umol.cm2.hr) %>%
+  pivot_wider(names_from = Temp.Cat, values_from = umol.cm2.hr,
+              names_prefix = "T") %>%
+  filter(!is.na(T20) & !is.na(T32)) %>%
+  mutate(Q10 = (T32 / T20)^(10 / 12))
+
+q10_ind_summary <- q10_ind %>%
+  group_by(Species) %>%
+  summarise(Q10_mean = mean(Q10), Q10_sd = sd(Q10),
+            Q10_se = sd(Q10) / sqrt(n()), n = n(), .groups = "drop")
+
+cat("Individual-level Q10 (mean ± SD):\n")
+print(as.data.frame(q10_ind_summary))
+```
+
+
+## 2.3 Arrhenius activation energy (5-point, 20–32°C)
+
+E estimated from linear regressions of ln-transformed respiration rates vs. 1/kT for each replicate, using measurements at up to five experimental temperatures (20, 24, 28, 30, and 32°C). Inverse absolute temperature was calculated using measured incubation temperatures.
+
+```{r arrhenius-regressions}
+rising <- dat %>%
+  filter(Temp.Cat %in% c(20, 24, 28, 30, 32)) %>%
+  mutate(inv_kT = 1 / (k_B * (Temp.C + 273.15)),
+         ln_rate = log(umol.cm2.hr))
+
+arr_results <- rising %>%
+  group_by(individual.ID, Species) %>%
+  summarise(
+    n_pts = n(),
+    model = list(lm(ln_rate ~ inv_kT)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    E = -map_dbl(model, ~ coef(.x)[2]),
+    r2 = map_dbl(model, ~ summary(.x)$r.squared),
+    p = map_dbl(model, ~ {
+      s <- summary(.x)
+      pf(s$fstatistic[1], s$fstatistic[2], s$fstatistic[3], lower.tail = FALSE)
+    }),
+    slope = map_dbl(model, ~ coef(.x)[2]),
+    intercept = map_dbl(model, ~ coef(.x)[1])
+  ) %>%
+  select(-model)
+
+cat("Individual E values:\n")
+print(as.data.frame(arr_results %>% select(individual.ID, Species, E, r2, p)))
+```
+
+```{r arrhenius-summary}
+arr_summary <- arr_results %>%
+  group_by(Species) %>%
+  summarise(E_mean = mean(E), E_sd = sd(E), E_se = sd(E) / sqrt(n()),
+            r2_mean = mean(r2), n = n(), n_sig = sum(p < 0.05),
+            .groups = "drop")
+
+cat("Species E summaries:\n")
+print(as.data.frame(arr_summary))
+```
+
+```{r arrhenius-anova}
+cat("4-species ANOVA on Arrhenius E:\n")
+e_aov <- aov(E ~ Species, data = arr_results)
+print(summary(e_aov))
+
+# Adjusted R²
+s <- summary(e_aov)[[1]]
+r2 <- s$`Sum Sq`[1] / sum(s$`Sum Sq`)
+n <- sum(s$Df) + 1
+adj_r2 <- 1 - (1 - r2) * (n - 1) / (n - s$Df[1] - 1)
+cat(sprintf("R² = %.4f, Adj R² = %.4f\n", r2, adj_r2))
+```
+
+
+```{r arrhenius-pairwise}
+cat("Pairwise t-tests (Bonferroni):\n")
+
+pw_e <- pairwise.t.test(
+  arr_results$E,
+  arr_results$Species,
+  p.adjust.method = "bonferroni",
+  pool.sd = FALSE,
+  var.equal = TRUE
+)
+
+print(pw_e)
+```
+
+
+```{r e-q10-correlation}
+cat("E–Q10 correlation (4 species):\n")
+
+e_q10 <- arr_summary %>%
+  select(Species, E_mean) %>%
+  inner_join(
+    q10_species %>% select(Species, Q10),
+    by = "Species"
+  )
+
+print(cor.test(e_q10$E_mean, e_q10$Q10,
+               method = "pearson"))
+```
+
+## 2.4 Rate-by-temperature ANOVAs (log-transformed)
+
+```{r rate-anovas}
+temps <- c(20, 24, 28, 30, 32, 34, 36)
+rate_anova_results <- data.frame()
+
+cat("One-way ANOVA (log-transformed) at each temperature:\n\n")
+for (temp in temps) {
+  d <- dat %>% filter(Temp.Cat == temp) %>%
+    mutate(log_rate = log(umol.cm2.hr))
+  aov_res <- aov(log_rate ~ Species, data = d)
+  s <- summary(aov_res)
+  f_val <- s[[1]]$`F value`[1]
+  p_val <- s[[1]]$`Pr(>F)`[1]
+  n <- nrow(d)
+  ss_mod <- s[[1]]$`Sum Sq`[1]
+  ss_res <- s[[1]]$`Sum Sq`[2]
+  r2 <- ss_mod / (ss_mod + ss_res)
+  adj_r2 <- 1 - (1 - r2) * (n - 1) / (n - s[[1]]$Df[1] - 1)
+  sig <- ifelse(p_val < 0.001, "***", ifelse(p_val < 0.01, "**",
+         ifelse(p_val < 0.05, "*", "ns")))
+
+  cat(sprintf("  %d°C: F(%d,%d) = %.2f, p = %.6f, Adj R² = %.3f %s\n",
+              temp, s[[1]]$Df[1], s[[1]]$Df[2], f_val, p_val, adj_r2, sig))
+
+  rate_anova_results <- rbind(rate_anova_results,
+    data.frame(temp = temp, F = f_val, p = p_val,
+               adj_r2 = adj_r2, n = n, df_resid = s[[1]]$Df[2]))
+}
+
+# Holm correction across 7 temperature-specific ANOVAs
+rate_anova_results$p_holm <- p.adjust(rate_anova_results$p, method = "holm")
+
+cat("\nHolm-adjusted ANOVA p-values:\n")
+for (i in 1:nrow(rate_anova_results)) {
+  cat(sprintf("  %d°C: p_raw = %.2e → p_holm = %.2e\n",
+              rate_anova_results$temp[i],
+              rate_anova_results$p[i],
+              rate_anova_results$p_holm[i]))
+}
+```
+
+### ANOVA assumption diagnostics
+
+Shapiro-Wilk tests for residual normality and Levene's tests for
+homogeneity of variance for ANOVAs on log-transformed respiration
+rates at each temperature. Additional residual and influence
+diagnostics and a Kruskal-Wallis sensitivity analysis are conducted
+at 24°C, where a departure from residual normality was detected.
+Assumption diagnostics are also conducted for Arrhenius activation
+energy (E).
+
+```{r assumption-tests}
+# ANOVA assumption diagnostics
+cat("ANOVA assumption diagnostics (log-transformed rates):\n\n")
+cat(sprintf("%-6s | %-24s | %-20s\n",
+            "Temp", "Shapiro-Wilk residuals", "Levene's"))
+cat(paste(rep("-", 60), collapse = ""), "\n")
+
+for (temp in temps) {
+
+  d <- dat %>%
+    filter(Temp.Cat == temp) %>%
+    mutate(log_rate = log(umol.cm2.hr))
+
+  # Fit one-way ANOVA
+  aov_res <- aov(log_rate ~ Species, data = d)
+
+  # Normality of ANOVA residuals
+  sw <- shapiro.test(residuals(aov_res))
+
+  # Homogeneity of variance
+  lev <- leveneTest(log_rate ~ Species, data = d)
+  lev_p <- lev$`Pr(>F)`[1]
+
+  cat(sprintf("%-6s | p = %-18.3f | p = %.3f\n",
+              paste0(temp, "°C"),
+              sw$p.value,
+              lev_p))
+}
+
+# Sensitivity analysis at 24°C
+# Shapiro-Wilk diagnostics indicated a departure from
+# residual normality at this temperature.
+
+d24 <- dat %>%
+  filter(Temp.Cat == 24) %>%
+  mutate(log_rate = log(umol.cm2.hr))
+
+aov24 <- aov(log_rate ~ Species, data = d24)
+
+# Visual assessment of residuals
+par(mfrow = c(1, 2))
+plot(aov24, which = 1)
+plot(aov24, which = 2)
+par(mfrow = c(1, 1))
+
+# Assess influential observations
+influence24 <- d24 %>%
+  mutate(
+    standardized_residual = rstandard(aov24),
+    cooks_distance = cooks.distance(aov24)
+  ) %>%
+  arrange(desc(cooks_distance))
+
+cat("\nInfluence diagnostics at 24°C:\n")
+
+print(
+  influence24 %>%
+    select(individual.ID, Species, umol.cm2.hr,
+           standardized_residual, cooks_distance) %>%
+    head(5)
+)
+
+# Nonparametric sensitivity analysis
+# All biological replicates are retained.
+cat("\nKruskal-Wallis sensitivity analysis at 24°C:\n")
+
+kw24 <- kruskal.test(log_rate ~ Species, data = d24)
+print(kw24)
+
+# Arrhenius E assumption diagnostics
+cat("\nArrhenius E assumption diagnostics:\n")
+
+for (sp in sp_order) {
+  sp_e <- arr_results %>%
+    filter(Species == sp) %>%
+    pull(E)
+
+  sw <- shapiro.test(sp_e)
+
+  cat(sprintf("  %s: Shapiro-Wilk p = %.3f\n",
+              sp, sw$p.value))
+}
+
+lev_e <- leveneTest(E ~ Species, data = arr_results)
+
+cat(sprintf("  Levene's test: p = %.3f\n",
+            lev_e$`Pr(>F)`[1]))
+```
+
+```{r habitat-comparisons}
+# Habitat-group comparisons (octocorals vs shallow-water species)
+# Welch's two-sample t-tests on log-transformed rates at each temperature.
+# Percentage differences are descriptive and calculated from untransformed rates.
+cat("\nHabitat group comparisons (octocorals vs shallow):\n\n")
+
+habitat_results <- data.frame()
+
+for (temp in temps) {
+  d <- dat %>% filter(Temp.Cat == temp) %>%
+    mutate(log_rate = log(umol.cm2.hr))
+  octo <- d %>% filter(Species %in% c("Pdarw", "Mplan")) %>% pull(log_rate)
+  shallow <- d %>% filter(Species %in% c("Bgran", "Tcocc")) %>% pull(log_rate)
+  tt <- t.test(octo, shallow)
+
+  # Descriptive means from untransformed rates
+  octo_raw <- d %>% filter(Species %in% c("Pdarw", "Mplan")) %>%
+    pull(umol.cm2.hr) %>% mean()
+  shallow_raw <- d %>% filter(Species %in% c("Bgran", "Tcocc")) %>%
+    pull(umol.cm2.hr) %>% mean()
+  pct <- ((octo_raw - shallow_raw) / shallow_raw) * 100
+
+  habitat_results <- rbind(habitat_results, data.frame(
+    Temperature = temp,
+    n_octo = length(octo),
+    n_shallow = length(shallow),
+    mean_octo_raw = octo_raw,
+    mean_shallow_raw = shallow_raw,
+    pct_diff_raw = pct,
+    t_stat = unname(tt$statistic),
+    df_welch = unname(tt$parameter),
+    p_raw = tt$p.value
+  ))
+}
+
+# Holm correction across 7 habitat-group comparisons
+habitat_results$p_holm <- p.adjust(habitat_results$p_raw, method = "holm")
+
+for (i in 1:nrow(habitat_results)) {
+  sig <- ifelse(habitat_results$p_holm[i] < 0.001, "***",
+         ifelse(habitat_results$p_holm[i] < 0.01, "**",
+         ifelse(habitat_results$p_holm[i] < 0.05, "*", "ns")))
+  cat(sprintf("  %d°C: Octo=%.1f, Shallow=%.1f (%+.0f%%), t(%.1f)=%.2f, p_raw=%.4f, p_holm=%.4f %s\n",
+              habitat_results$Temperature[i],
+              habitat_results$mean_octo_raw[i],
+              habitat_results$mean_shallow_raw[i],
+              habitat_results$pct_diff_raw[i],
+              habitat_results$df_welch[i],
+              habitat_results$t_stat[i],
+              habitat_results$p_raw[i],
+              habitat_results$p_holm[i], sig))
+}
+```
+
+
+## 2.5 Site temperature comparison (2023 logger data)
+
+Reproduces the 25.4 vs. 24.7°C comparison reported in Discussion Section 4.1.
+
+```{r temperature-comparison}
+temp_logger <- read.csv("temperature_logger_2023.csv")
+
+# Convert dates to a consistent format
+temp_logger$Date <- as.Date(temp_logger$Date,
+                           format = "%Y-%m-%d")
+
+temp_logger$Date.1 <- as.Date(temp_logger$Date.1,
+                             format = "%m/%d/%y")
+
+# Descriptive site temperature comparison
+cat("Site temperature comparison (Feb-Mar 2023):\n\n")
+
+cat(sprintf("  Cerro Tijeretas (shallow): mean = %.1f°C\n",
+            mean(temp_logger$Cerro_Tijeretas, na.rm = TRUE)))
+
+cat(sprintf("  Cerro Mundo (deeper):      mean = %.1f°C\n",
+            mean(temp_logger$Cerro_mundo, na.rm = TRUE)))
+
+# Date ranges for each site
+date_range_ct <- range(temp_logger$Date.1, na.rm = TRUE)
+date_range_cm <- range(temp_logger$Date, na.rm = TRUE)
+
+n_days_ct <- as.numeric(difftime(
+  date_range_ct[2], date_range_ct[1], units = "days"))
+
+n_days_cm <- as.numeric(difftime(
+  date_range_cm[2], date_range_cm[1], units = "days"))
+
+cat(sprintf("  Cerro Tijeretas recording period: %s to %s (%.0f days)\n",
+            format(date_range_ct[1], "%Y-%m-%d"),
+            format(date_range_ct[2], "%Y-%m-%d"),
+            n_days_ct))
+
+cat(sprintf("  Cerro Mundo recording period: %s to %s (%.0f days)\n",
+            format(date_range_cm[1], "%Y-%m-%d"),
+            format(date_range_cm[2], "%Y-%m-%d"),
+            n_days_cm))
+```
+
+
+---
+
+# Part 3: TPC model selection (untransformed rates, 5 models)
+
+Assesses whether each replicate's thermal response is better described
+by a peaked or monotonically increasing model. Five candidates:
+
+- **Peaked:** Gaussian (3 params), Pawar 2018 (4 params), Sharpe-Schoolfield high (4 params)
+- **Monotonic:** Simple Arrhenius exponential (2 params), Boltzmann sigmoid (4 params)
+
+The simple exponential provides a parsimonious monotonic alternative with fewer estimated parameters than any of the candidate peaked models.
+
+```{r model-definitions}
+# Peaked models
+gaussian_1987 <- function(temp, rmax, topt, a) {
+  rmax * exp(-0.5 * ((temp - topt) / a)^2)
+}
+
+pawar_2018 <- function(temp, r_tref, e, eh, topt) {
+  tref <- 20
+  T <- temp + 273.15; Tref <- tref + 273.15; Topt_K <- topt + 273.15
+  boltz <- exp(e * (1 / (k_B * Tref) - 1 / (k_B * T)))
+  inact_num <- 1 + (e / (eh - e)) * exp((eh / k_B) * (1 / Topt_K - 1 / T))
+  inact_den <- 1 + (e / (eh - e)) * exp((eh / k_B) * (1 / Topt_K - 1 / Tref))
+  result <- r_tref * boltz * (inact_den / inact_num)
+  ifelse(is.finite(result), result, 0)
+}
+
+sharpeschoolhigh_1981 <- function(temp, r_tref, e, eh, th) {
+  tref <- 20
+  T <- temp + 273.15; Tref <- tref + 273.15; Th <- th + 273.15
+  boltz <- exp((e / k_B) * (1 / Tref - 1 / T))
+  inact <- 1 + exp((eh / k_B) * (1 / Th - 1 / T))
+  inact_ref <- 1 + exp((eh / k_B) * (1 / Th - 1 / Tref))
+  result <- r_tref * boltz * (inact_ref / inact)
+  ifelse(is.finite(result), result, 0)
+}
+
+# Monotonic models
+simple_exponential <- function(temp, r0, e) {
+  tref <- 20
+  T <- temp + 273.15; Tref <- tref + 273.15
+  r0 * exp((e / k_B) * (1 / Tref - 1 / T))
+}
+
+boltzmann_sigmoid <- function(temp, a, b, tm, s) {
+  result <- a + (b - a) / (1 + exp(-(temp - tm) / s))
+  ifelse(is.finite(result), result, b)
+}
+
+# AICc (including residual variance parameter)
+calc_aicc <- function(mod, n) {
+  k <- attr(logLik(mod), "df")
+
+  if (n <= k + 1) return(Inf)
+
+  AIC(mod) + (2 * k * (k + 1)) / (n - k - 1)
+}
+```
+
+```{r fit-all-models}
+# Model specifications
+model_specs <- list(
+  Exponential = list(
+    formula = umol.cm2.hr ~ simple_exponential(Temp.C, r0, e),
+    start = list(r0 = 15, e = 0.5),
+    lower = c(1, 0.01), upper = c(80, 3),
+    n_params = 2, type = "Monotonic"
+  ),
+  Gaussian = list(
+    formula = umol.cm2.hr ~ gaussian_1987(Temp.C, rmax, topt, a),
+    start = list(rmax = 40, topt = 33, a = 5),
+    lower = c(0, 20, 0.5), upper = c(100, 45, 30),
+    n_params = 3, type = "Peaked"
+  ),
+  Boltzmann = list(
+    formula = umol.cm2.hr ~ boltzmann_sigmoid(Temp.C, a, b, tm, s),
+    start = list(a = 10, b = 50, tm = 28, s = 3),
+    lower = c(0, 10, 20, 0.1), upper = c(30, 100, 40, 10),
+    n_params = 4, type = "Monotonic"
+  ),
+  Pawar = list(
+    formula = umol.cm2.hr ~ pawar_2018(Temp.C, r_tref, e, eh, topt),
+    start = list(r_tref = 15, e = 0.5, eh = 2.0, topt = 34),
+    lower = c(1, 0.1, 0.5, 25), upper = c(80, 2.0, 10, 42),
+    n_params = 4, type = "Peaked"
+  ),
+  SS_high = list(
+    formula = umol.cm2.hr ~ sharpeschoolhigh_1981(Temp.C, r_tref, e, eh, th),
+    start = list(r_tref = 15, e = 0.5, eh = 2.0, th = 36),
+    lower = c(1, 0.1, 0.5, 30), upper = c(80, 2.0, 10, 45),
+    n_params = 4, type = "Peaked"
+  )
+)
+
+# Multiple-start nonlinear model fitting
+set.seed(123)
+
+fit_multistart <- function(ms, d, n_starts = 50) {
+
+  best_fit <- NULL
+  best_rss <- Inf
+
+  for (i in seq_len(n_starts)) {
+
+    # Retain original starting values for first attempt
+    if (i == 1) {
+      starts <- ms$start
+    } else {
+      starts <- as.list(runif(
+        length(ms$start),
+        min = ms$lower,
+        max = ms$upper
+      ))
+      names(starts) <- names(ms$start)
+    }
+
+    # Peaked models require eh > e
+    if (all(c("e", "eh") %in% names(starts))) {
+      if (starts$eh <= starts$e) next
+    }
+
+    fit <- tryCatch({
+      nlsLM(
+        ms$formula,
+        data = d,
+        start = starts,
+        lower = ms$lower,
+        upper = ms$upper,
+        control = nls.lm.control(maxiter = 500)
+      )
+    }, error = function(e) NULL)
+
+    # Retain only successfully converged fits
+    if (is.null(fit)) next
+    if (!isTRUE(fit$convInfo$isConv)) next
+
+    pars <- coef(fit)
+
+    # Reject biologically invalid fitted parameters
+    if (all(c("e", "eh") %in% names(pars))) {
+      if (pars["eh"] <= pars["e"]) next
+    }
+
+    rss <- sum(residuals(fit)^2)
+
+    if (is.finite(rss) && rss < best_rss) {
+      best_fit <- fit
+      best_rss <- rss
+    }
+  }
+
+  return(best_fit)
+}
+
+# Fit all models to each replicate
+model_results <- data.frame()
+
+for (ind in unique(dat$individual.ID)) {
+  d <- dat %>% filter(individual.ID == ind) %>% arrange(Temp.C)
+  sp <- as.character(d$Species[1])
+  n <- nrow(d)
+  
+  row <- data.frame(individual_ID = ind, Species = sp, n = n,
+                    stringsAsFactors = FALSE)
+  aiccs <- c()
+  
+  for (mname in names(model_specs)) {
+    ms <- model_specs[[mname]]
+    fit <- fit_multistart(ms, d, n_starts = 50)
+    
+    if (!is.null(fit)) {
+      aicc <- calc_aicc(fit, n)
+      row[[paste0(mname, "_aicc")]] <- aicc
+      aiccs[mname] <- aicc
+    } else {
+      row[[paste0(mname, "_aicc")]] <- Inf
+      aiccs[mname] <- Inf
+    }
+  }
+  
+  row$best_model <- names(which.min(aiccs))
+  row$best_aicc  <- min(aiccs)
+  row$model_type <- model_specs[[row$best_model]]$type
+  
+  # Delta AICs
+  for (mname in names(model_specs)) {
+    col <- paste0(mname, "_aicc")
+    row[[paste0("delta_", mname)]] <- ifelse(
+      is.finite(row[[col]]), row[[col]] - row$best_aicc, NA
+    )
+  }
+  
+  model_results <- bind_rows(model_results, row)
+}
+```
+
+```{r model-selection-results}
+cat("Model selection summary:\n\n")
+for (sp in sp_order) {
+  sp_data <- model_results %>% filter(Species == sp)
+  peaked <- sum(sp_data$model_type == "Peaked")
+  mono   <- sum(sp_data$model_type == "Monotonic")
+  cat(sprintf("  %s: Peaked=%d/%d, Monotonic=%d/%d\n",
+              sp, peaked, nrow(sp_data), mono, nrow(sp_data)))
+}
+
+total_p <- sum(model_results$model_type == "Peaked")
+total_m <- sum(model_results$model_type == "Monotonic")
+cat(sprintf("\n  TOTAL: Peaked=%d/%d, Monotonic=%d/%d\n",
+            total_p, nrow(model_results), total_m, nrow(model_results)))
+cat("\nModel frequency:\n")
+print(table(model_results$best_model))
+```
+
+## 3.1 Exploratory Gaussian-derived thermal optima
+
+Although exponential models were preferred by AICc for all replicates, Gaussian models received comparatively greater support for several P. darwinii replicates. Gaussian models are refitted using the same multiple-start procedure to extract exploratory thermal optima and assess whether these estimates fall within the measured temperature range. Refitted AICc values are compared with those from the original model selection analysis to verify consistency.
+
+These estimates are conditional on the Gaussian model and are not interpreted as robust estimates of thermal optima.
+
+```{r gaussian-optima-check}
+set.seed(123)
+
+gaussian_check <- bind_rows(lapply(
+  unique(dat$individual.ID[dat$Species == "Pdarw"]),
+  function(ind) {
+
+    d <- dat %>%
+      filter(individual.ID == ind) %>%
+      arrange(Temp.C)
+
+    fit <- fit_multistart(
+      model_specs$Gaussian, d, n_starts = 50
+    )
+
+    if (is.null(fit)) return(NULL)
+
+    pars <- coef(fit)
+
+    data.frame(
+      individual_ID = ind,
+      n = nrow(d),
+      Topt = unname(pars["topt"]),
+      Rmax = unname(pars["rmax"]),
+      Gaussian_aicc_refit = calc_aicc(fit, nrow(d)),
+      within_range = pars["topt"] >= min(d$Temp.C) &
+                     pars["topt"] <= max(d$Temp.C)
+    )
+  }
+)) %>%
+  left_join(
+    model_results %>%
+      select(individual_ID, Gaussian_aicc,
+             delta_Gaussian, best_model),
+    by = "individual_ID"
+  ) %>%
+  mutate(
+    aicc_difference = Gaussian_aicc_refit - Gaussian_aicc
+  ) %>%
+  arrange(delta_Gaussian)
+
+print(as.data.frame(gaussian_check), digits = 5)
+
+gaussian_check %>%
+  summarise(
+    n_replicates = n(),
+    median_Topt = median(Topt),
+    n_within_range = sum(within_range),
+    min_Topt_within = min(Topt[within_range]),
+    max_Topt_within = max(Topt[within_range]),
+    max_aicc_difference = max(abs(aicc_difference))
+  )
+```
+
+---
+
+# Part 4: Figures
+
+## Figure 1: Thermal response profiles with Arrhenius predictions
+
+The figure presents observed respiration rates across the full experimental
+temperature range, with Arrhenius predictions across 20–32°C derived from
+the individual-level regressions calculated in Part 2.
+
+Individual predictions are back-transformed before calculating species
+means and pointwise 95% confidence intervals. Observed species means
+and associated standard errors are calculated from untransformed
+respiration rates.
+
+```{r fig1, fig.width=6.65, fig.height=5.51}
+
+# Reuse individual Arrhenius regressions from Part 2
+ind_fits <- arr_results %>%
+  select(Species, individual.ID, n_pts, slope, intercept, E)
+
+# Species-level activation energy summaries
+sp_E <- ind_fits %>%
+  group_by(Species) %>%
+  summarise(
+    mean_E = mean(E),
+    sd_E = sd(E),
+    n = n(),
+    .groups = "drop"
+  )
+
+# Two-line legend labels with species mean activation energies
+sp_legend_labels <- as.expression(lapply(sp_order, function(sp) {
+
+  E_val <- sp_E$mean_E[sp_E$Species == sp]
+
+  sp_name <- switch(sp,
+    Pdarw = "P. darwinii",
+    Mplan = "M. plantaginea",
+    Bgran = "B. grande",
+    Tcocc = "T. coccinea"
+  )
+
+  bquote(
+    atop(
+      italic(.(sp_name)),
+      italic(E) ~ "=" ~ .(sprintf("%.3f", E_val)) ~ "eV"
+    )
+  )
+}))
+
+# Temperature grid for Arrhenius predictions
+temp_grid <- seq(20, 32, length.out = 200)
+inv_kT_grid <- 1 / (k_B * (temp_grid + 273.15))
+
+# Individual predictions and pointwise 95% confidence intervals
+arr_pred_list <- list()
+
+for (sp in sp_order) {
+
+  sp_fits <- ind_fits %>%
+    filter(Species == sp)
+
+  n_ind <- nrow(sp_fits)
+  t_crit <- qt(0.975, df = n_ind - 1)
+
+  # Individual predictions on the log scale
+  pred_matrix <- matrix(
+    NA_real_,
+    nrow = n_ind,
+    ncol = length(inv_kT_grid)
+  )
+
+  for (i in seq_len(n_ind)) {
+    pred_matrix[i, ] <-
+      sp_fits$slope[i] * inv_kT_grid +
+      sp_fits$intercept[i]
+  }
+
+  # Arithmetic mean of back-transformed individual predictions
+  rate_matrix <- exp(pred_matrix)
+  mean_rate <- colMeans(rate_matrix)
+  se_rate <- apply(rate_matrix, 2, sd) / sqrt(n_ind)
+
+  arr_pred_list[[sp]] <- data.frame(
+    Species = sp,
+    temp = temp_grid,
+    inv_kT = inv_kT_grid,
+    mean_rate = mean_rate,
+    ci_lo_rate = mean_rate - t_crit * se_rate,
+    ci_hi_rate = mean_rate + t_crit * se_rate
+  )
+}
+
+arr_pred_df <- bind_rows(arr_pred_list) %>%
+  mutate(Species = factor(Species, levels = sp_order))
+
+# Observed respiration rates: species means ± SE
+rate_summary <- dat %>%
+  group_by(Species, Temp.Cat) %>%
+  summarise(
+    mean_rate = mean(umol.cm2.hr),
+    se_rate = sd(umol.cm2.hr) / sqrt(n()),
+    n = n(),
+    .groups = "drop"
+  )
+
+# Figure 1: Observed respiration rates and Arrhenius predictions
+fig1 <- ggplot() +
+
+  # Upper limit of Arrhenius fitting range
+  geom_vline(
+    xintercept = 32,
+    linetype = "dotted",
+    color = "grey60",
+    linewidth = 0.4
+  ) +
+
+  # Pointwise 95% confidence intervals
+  geom_ribbon(
+    data = arr_pred_df,
+    aes(
+      x = temp,
+      ymin = ci_lo_rate,
+      ymax = ci_hi_rate,
+      fill = Species
+    ),
+    alpha = 0.15,
+    show.legend = FALSE
+  ) +
+
+  # Individual observations
+  geom_point(
+    data = dat,
+    aes(
+      x = Temp.Cat,
+      y = umol.cm2.hr,
+      color = Species
+    ),
+    position = position_jitter(
+      width = 0.35,
+      height = 0,
+      seed = 42
+    ),
+    alpha = 0.30,
+    size = 1.5,
+    show.legend = FALSE
+  ) +
+
+  # Species mean Arrhenius predictions
+  geom_line(
+    data = arr_pred_df,
+    aes(
+      x = temp,
+      y = mean_rate,
+      color = Species
+    ),
+    linewidth = 0.9
+  ) +
+
+  # Observed species means ± SE
+  geom_errorbar(
+    data = rate_summary,
+    aes(
+      x = Temp.Cat,
+      ymin = mean_rate - se_rate,
+      ymax = mean_rate + se_rate,
+      color = Species
+    ),
+    width = 0.5,
+    linewidth = 0.7,
+    show.legend = FALSE
+  ) +
+
+  geom_point(
+    data = rate_summary,
+    aes(
+      x = Temp.Cat,
+      y = mean_rate,
+      color = Species
+    ),
+    size = 2.5
+  ) +
+
+  scale_color_manual(
+    values = sp_colors,
+    breaks = sp_order,
+    labels = sp_legend_labels,
+    name = NULL
+  ) +
+
+  scale_fill_manual(
+    values = sp_colors,
+    guide = "none"
+  ) +
+
+  scale_x_continuous(
+    breaks = c(20, 24, 28, 30, 32, 34, 36, 38)
+  ) +
+
+  scale_y_continuous(
+    breaks = seq(10, 70, by = 10)
+  ) +
+
+  labs(
+    x = "Temperature (°C)",
+    y = expression(
+      Respiration~rate~(mu*mol~O[2]~g^{-1}~h^{-1})
+    )
+  ) +
+
+  theme_classic(
+  base_size = 10,
+  base_family = "Helvetica"
+) +
+
+theme(
+  axis.title = element_text(size = 11),
+  axis.text = element_text(size = 9, color = "black"),
+  axis.line = element_line(linewidth = 0.5),
+
+  # Legend formatting
+  legend.position = "top",
+  legend.direction = "horizontal",
+  legend.justification = "center",
+  legend.text = element_text(
+  size = 9,
+  hjust = 0.5,
+  margin = margin(l = 20, r = 20)
+),
+
+legend.key.width = grid::unit(0.7, "cm"),
+legend.key.height = grid::unit(0.4, "cm"),
+
+legend.spacing.x = grid::unit(0.5, "cm"),
+legend.box.spacing = grid::unit(0.4, "cm"),
+legend.margin = margin(2, 0, 4, 0),
+
+  plot.margin = margin(5, 5, 5, 5)
+) +
+
+guides(
+  color = guide_legend(
+    nrow = 1,
+    byrow = TRUE,
+    label.position = "bottom",
+    label.hjust = 0.5
+  )
+)
+
+fig1
+
+# Export Figure 1 at MEPS publication width
+dir.create("Figures", showWarnings = FALSE)
+
+# Vector PDF
+ggsave(
+  filename = "Figures/Fig1_thermal_arrhenius.pdf",
+  plot = fig1,
+  width = 169,
+  height = 140,
+  units = "mm",
+  device = cairo_pdf,
+  bg = "white"
+)
+
+# High-resolution TIFF
+ggsave(
+  filename = "Figures/Fig1_thermal_arrhenius.tiff",
+  plot = fig1,
+  width = 169,
+  height = 140,
+  units = "mm",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+# High-resolution PNG
+ggsave(
+  filename = "Figures/Fig1_thermal_arrhenius.png",
+  plot = fig1,
+  width = 169,
+  height = 140,
+  units = "mm",
+  dpi = 600,
+  bg = "white"
+)
+
+```
+
+
+
+## Figure 2: Temperature sensitivity (Q10 and activation energy)
+
+```{r fig2, fig.width=6.65, fig.height=4.33}
+
+# Species labels
+species_labels <- c(
+  "Pdarw" = "P. darwinii",
+  "Mplan" = "M. plantaginea",
+  "Bgran" = "B. grande",
+  "Tcocc" = "T. coccinea"
+)
+
+# Shared formatting for both panels
+fig2_theme <- theme_classic(
+  base_size = 10,
+  base_family = "Helvetica"
+) +
+  theme(
+    axis.title = element_text(size = 11),
+    axis.text = element_text(size = 9, color = "black"),
+    axis.text.x = element_text(
+  size = 9,
+  face = "italic",
+  angle = 27,
+  hjust = 1,
+  vjust = 1,
+  margin = margin(t = 4)
+),
+    axis.line = element_line(linewidth = 0.5),
+    axis.ticks = element_line(linewidth = 0.5),
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 11),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+# Panel (a): Species-level Q10
+p2a <- ggplot(
+  q10_species %>%
+    mutate(Species = factor(Species, levels = sp_order)),
+  aes(x = Species, y = Q10, fill = Species)
+) +
+
+  geom_col(width = 0.65) +
+
+  geom_text(
+    aes(label = sprintf("%.2f", Q10)),
+    vjust = -0.5,
+    size = 9 / ggplot2::.pt,
+    family = "Helvetica"
+  ) +
+
+  scale_fill_manual(values = sp_colors) +
+
+  scale_x_discrete(labels = species_labels) +
+
+  scale_y_continuous(
+    breaks = seq(0, 3, by = 1),
+    limits = c(0, 3),
+    expand = expansion(mult = c(0, 0))
+  ) +
+
+  labs(
+    x = NULL,
+    y = expression(italic(Q)[10]~"(20–32°C)"),
+    title = "(a)"
+  ) +
+
+  fig2_theme
+
+# Panel (b): Individual Arrhenius activation energies
+
+# Significance groups from Bonferroni-adjusted pairwise tests
+sig_letters <- arr_results %>%
+  mutate(Species = factor(Species, levels = sp_order)) %>%
+  group_by(Species) %>%
+  summarise(
+    y = max(E) + 0.04,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    label = case_when(
+      Species == "Pdarw" ~ "a",
+      Species == "Mplan" ~ "b",
+      Species == "Bgran" ~ "c",
+      Species == "Tcocc" ~ "c"
+    )
+  )
+
+p2b <- ggplot(
+  arr_results %>%
+    mutate(Species = factor(Species, levels = sp_order)),
+  aes(x = Species, y = E)
+) +
+
+  # Individual activation energy estimates
+  geom_point(
+    aes(color = Species),
+    position = position_jitter(
+      width = 0.10, height = 0, seed = 42
+    ),
+    alpha = 0.55,
+    size = 2.0
+  ) +
+
+  # Species means ± SE
+  stat_summary(
+    fun.data = mean_se,
+    geom = "errorbar",
+    width = 0.18,
+    linewidth = 0.6,
+    color = "black"
+  ) +
+
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    size = 2.5,
+    color = "black"
+  ) +
+
+  # Significance letters
+  geom_text(
+    data = sig_letters,
+    aes(x = Species, y = y, label = label),
+    inherit.aes = FALSE,
+    fontface = "bold",
+    family = "Helvetica",
+    size = 10 / ggplot2::.pt
+  ) +
+
+  scale_color_manual(values = sp_colors) +
+
+  scale_x_discrete(labels = species_labels) +
+
+  scale_y_continuous(
+    breaks = seq(0.2, 1.0, by = 0.1)
+  ) +
+
+  labs(
+    x = NULL,
+    y = expression("Activation energy, " * italic(E) * " (eV)"),
+    title = "(b)"
+  ) +
+
+  fig2_theme
+
+# Combine panels
+fig2 <- cowplot::plot_grid(
+  p2a, p2b,
+  ncol = 2,
+  align = "hv",
+  axis = "tb",
+  rel_widths = c(1, 1)
+)
+
+fig2
+
+# Export final figure
+dir.create("Figures", showWarnings = FALSE)
+
+# Vector PDF
+ggsave(
+  "Figures/Fig2_temperature_sensitivity.pdf",
+  plot = fig2,
+  device = grDevices::cairo_pdf,
+  width = 169,
+  height = 110,
+  units = "mm",
+  bg = "white"
+)
+
+# High-resolution PNG
+ggsave(
+  "Figures/Fig2_temperature_sensitivity.png",
+  plot = fig2,
+  width = 169,
+  height = 110,
+  units = "mm",
+  dpi = 600,
+  bg = "white"
+)
+
+# Publication-quality TIFF
+ggsave(
+  "Figures/Fig2_temperature_sensitivity.tiff",
+  plot = fig2,
+  width = 169,
+  height = 110,
+  units = "mm",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+```
+
+
+
+
+## Figure S1: Individual thermal response profiles
+
+```{r figS1, fig.width=6.65, fig.height=5.31}
+
+# Reuse individual Arrhenius regressions from Part 2
+s1_fits <- arr_results %>%
+  select(Species, individual.ID, slope, intercept)
+
+# Temperature grid for Arrhenius predictions
+s1_temp_grid <- seq(20, 32, length.out = 200)
+s1_inv_kT <- 1 / (k_B * (s1_temp_grid + 273.15))
+
+# Back-transformed predictions for each individual
+s1_pred <- bind_rows(
+  lapply(seq_len(nrow(s1_fits)), function(i) {
+
+    data.frame(
+      Species = s1_fits$Species[i],
+      individual.ID = s1_fits$individual.ID[i],
+      temp = s1_temp_grid,
+      pred_rate = exp(
+        s1_fits$slope[i] * s1_inv_kT +
+        s1_fits$intercept[i]
+      )
+    )
+
+  })
+) %>%
+  mutate(Species = factor(Species, levels = sp_order))
+
+# Italicized species labels
+sp_facet_labels <- c(
+  Pdarw = "italic('Pacifigorgia darwinii')",
+  Mplan = "italic('Muricea plantaginea')",
+  Bgran = "italic('Bunodosoma grande')",
+  Tcocc = "italic('Tubastraea coccinea')"
+)
+
+# Figure S1
+figS1 <- ggplot() +
+
+  # Upper limit of Arrhenius fitting range
+  geom_vline(
+    xintercept = 32,
+    linetype = "dotted",
+    color = "grey60",
+    linewidth = 0.4
+  ) +
+
+  # Individual Arrhenius predictions
+  geom_line(
+    data = s1_pred,
+    aes(
+      x = temp,
+      y = pred_rate,
+      group = individual.ID,
+      color = Species
+    ),
+    alpha = 0.85,
+    linewidth = 0.5
+  ) +
+
+  # Individual observations across all temperatures
+  geom_point(
+    data = dat %>%
+      mutate(Species = factor(Species, levels = sp_order)),
+    aes(
+      x = Temp.Cat,
+      y = umol.cm2.hr,
+      color = Species
+    ),
+    alpha = 0.50,
+    size = 1.3
+  ) +
+
+  facet_wrap(
+    ~ Species,
+    nrow = 2,
+    ncol = 2,
+    scales = "free_y",
+    labeller = labeller(
+      Species = as_labeller(
+        sp_facet_labels, label_parsed
+      )
+    )
+  ) +
+
+  scale_color_manual(
+    values = sp_colors,
+    guide = "none"
+  ) +
+
+  scale_x_continuous(
+    breaks = c(20, 24, 28, 30, 32, 34, 36, 38)
+  ) +
+
+  labs(
+    x = "Temperature (°C)",
+    y = expression(
+      Respiration~rate~(mu*mol~O[2]~g^{-1}~h^{-1})
+    )
+  ) +
+
+  theme_classic(
+    base_size = 9,
+    base_family = "Arial"
+  ) +
+
+  theme(
+    strip.background = element_blank(),
+
+    strip.text = element_text(
+      size = 9,
+      color = "black",
+      margin = margin(b = 5)
+    ),
+
+    axis.title = element_text(
+      size = 9,
+      color = "black"
+    ),
+
+    axis.text = element_text(
+      size = 8,
+      color = "black"
+    ),
+
+    axis.title.x = element_text(
+      margin = margin(t = 6)
+    ),
+
+    axis.title.y = element_text(
+      margin = margin(r = 6)
+    ),
+
+    axis.line = element_line(
+      linewidth = 0.4
+    ),
+
+    axis.ticks = element_line(
+      linewidth = 0.4
+    ),
+
+    panel.spacing.x = grid::unit(5, "mm"),
+    panel.spacing.y = grid::unit(5, "mm"),
+
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+figS1
+
+# Export final figure
+dir.create("Figures", showWarnings = FALSE)
+
+# Vector PDF
+ggsave(
+  "Figures/Fig_S1_individual_profiles.pdf",
+  plot = figS1,
+  device = cairo_pdf,
+  width = 169,
+  height = 135,
+  units = "mm",
+  bg = "white"
+)
+
+# High-resolution TIFF
+ggsave(
+  "Figures/Fig_S1_individual_profiles.tiff",
+  plot = figS1,
+  width = 169,
+  height = 135,
+  units = "mm",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+# High-resolution PNG
+ggsave(
+  "Figures/Fig_S1_individual_profiles.png",
+  plot = figS1,
+  width = 169,
+  height = 135,
+  units = "mm",
+  dpi = 600,
+  bg = "white"
+)
+
+```
+
+
+---
+
+# Part 5: Export tables
+
+```{r export-tables}
+# Table S1: Individual E and Q10
+table_s1 <- arr_results %>%
+  select(individual.ID, Species, E, r2, p, n_pts) %>%
+  left_join(q10_ind %>% select(individual.ID, Q10), by = "individual.ID") %>%
+  arrange(Species, individual.ID)
+
+# Table S2: Habitat-group Welch t-tests with Holm correction
+# Note: pct_diff_raw is the percentage difference between habitat-group means
+# calculated from untransformed respiration rates; inferential tests were
+# conducted on log-transformed rates.
+
+# Table S3: Pairwise E comparisons (expanded format)
+pw_expanded <- data.frame()
+
+for (i in 1:(length(sp_order)-1)) {
+  for (j in (i+1):length(sp_order)) {
+    sp1 <- sp_order[i]
+    sp2 <- sp_order[j]
+
+    g1 <- arr_results %>% filter(Species == sp1) %>% pull(E)
+    g2 <- arr_results %>% filter(Species == sp2) %>% pull(E)
+
+    tt <- t.test(g1, g2, var.equal = TRUE)
+
+    pw_expanded <- rbind(pw_expanded, data.frame(
+      Species1 = sp1, 
+      Species2 = sp2,
+      mean_diff = mean(g1) - mean(g2),
+      t = unname(tt$statistic),
+      df = unname(tt$parameter),
+      p_raw = tt$p.value,
+      p_bonferroni = min(tt$p.value * 6, 1)
+    ))
+  }
+}
+
+
+# Table S4: Full 5-model AICc selection
+table_s4 <- model_results %>%
+  select(individual_ID, Species, n,
+         delta_Exponential, delta_Gaussian, delta_Boltzmann,
+         delta_Pawar, delta_SS_high,
+         best_model, model_type)
+
+# ============================================================
+# Main manuscript Table 1: Species summary
+# ============================================================
+
+# Respiration mean ± SD at representative temperatures (incl. 24°C per reviewer)
+rate_table1 <- dat %>%
+  filter(Temp.Cat %in% c(20, 24, 28, 32)) %>%
+  group_by(Species, Temp.Cat) %>%
+  summarise(
+    mean_rate = mean(umol.cm2.hr, na.rm = TRUE),
+    sd_rate   = sd(umol.cm2.hr, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    rate_sd = sprintf("%.2f ± %.2f", mean_rate, sd_rate)
+  ) %>%
+  select(Species, Temp.Cat, rate_sd) %>%
+  pivot_wider(
+    names_from = Temp.Cat,
+    values_from = rate_sd,
+    names_prefix = "Rate_"
+  )
+
+# Match Q10 and E summaries by Species rather than row position
+table_1 <- tibble(Species = sp_order) %>%
+  left_join(
+    q10_species %>% select(Species, Q10),
+    by = "Species"
+  ) %>%
+  left_join(
+    as.data.frame(arr_summary) %>%
+      select(Species, E_mean, E_sd),
+    by = "Species"
+  ) %>%
+  left_join(rate_table1, by = "Species") %>%
+  mutate(
+    Species = sp_names[as.character(Species)],
+    n = 9,
+    Q10 = round(Q10, 2),
+    E_mean_sd = sprintf("%.3f ± %.3f", E_mean, E_sd)
+  ) %>%
+  select(
+    Species, n, Q10, E_mean_sd,
+    Rate_20, Rate_24, Rate_28, Rate_32
+  )
+
+
+# ============================================================
+# Main manuscript Table 2: Model summaries
+# ============================================================
+
+# Pull Arrhenius E statistics directly from the fitted ANOVA
+e_tab <- summary(e_aov)[[1]]
+
+e_F <- e_tab$`F value`[1]
+e_p <- e_tab$`Pr(>F)`[1]
+e_df_resid <- e_tab$Df[2]
+
+# Calculate R2 and adjusted R2 using the same approach used above
+e_ss_model <- e_tab$`Sum Sq`[1]
+e_ss_resid <- e_tab$`Sum Sq`[2]
+e_r2 <- e_ss_model / (e_ss_model + e_ss_resid)
+
+e_n <- nrow(arr_results)
+e_df_model <- e_tab$Df[1]
+
+e_adj_r2 <- 1 - (1 - e_r2) * (e_n - 1) /
+  (e_n - e_df_model - 1)
+
+e_row <- data.frame(
+  Metric   = "Arrhenius E",
+  df_resid = e_df_resid,
+  n        = e_n,
+  adj_r2   = round(e_adj_r2, 3),
+  F        = round(e_F, 2),
+  p        = ifelse(
+    e_p < 0.001,
+    "< 0.001",
+    sprintf("%.3f", e_p)
+  )
+)
+
+# Temperature-specific rate ANOVAs — use Holm-adjusted p-values
+rate_rows <- rate_anova_results %>%
+  transmute(
+    Metric   = paste0("Rate at ", temp, "°C"),
+    df_resid = df_resid,
+    n        = n,
+    adj_r2   = round(adj_r2, 3),
+    F        = round(F, 2),
+    p        = ifelse(
+      p_holm < 0.001,
+      "< 0.001",
+      sprintf("%.3f", p_holm)
+    )
+  )
+
+table_2 <- bind_rows(e_row, rate_rows)
+
+
+# Rate ANOVA summary
+
+# E species summary
+
+# ============================================================
+# Display tables for manuscript review
+# ============================================================
+
+cat("\n--- Table 1: Species summary ---\n")
+print(as.data.frame(table_1), row.names = FALSE)
+
+cat("\n--- Table 2: ANOVA summaries ---\n")
+print(as.data.frame(table_2), row.names = FALSE)
+
+cat("\n--- Table S1: Individual E and Q10 ---\n")
+print(as.data.frame(table_s1), row.names = FALSE)
+
+cat("\n--- Table S2: Habitat-group comparisons ---\n")
+print(as.data.frame(habitat_results), row.names = FALSE)
+
+cat("\n--- Table S3: Pairwise E comparisons ---\n")
+print(as.data.frame(pw_expanded), row.names = FALSE)
+
+cat("\n--- Table S4: Model selection (Delta AICc) ---\n")
+print(
+  as.data.frame(
+    table_s4 %>%
+      mutate(across(starts_with("delta_"), ~ round(., 2)))
+  ),
+  row.names = FALSE
+)
+
+cat("\nAll tables displayed.\n")
+```
+
+
+---
+
+
+```{r write-primary-tables}
+write.csv(table_1, "Output/Table_1.csv", row.names = FALSE)
+write.csv(table_2, "Output/Table_2.csv", row.names = FALSE)
+write.csv(table_s1, "Output/Table_S1_individual_E_Q10.csv", row.names = FALSE)
+write.csv(habitat_results, "Output/Table_S2_habitat_comparisons.csv", row.names = FALSE)
+write.csv(pw_expanded, "Output/Table_S3_pairwise_E.csv", row.names = FALSE)
+write.csv(table_s4, "Output/Table_S4_model_selection.csv", row.names = FALSE)
+write.csv(rate_anova_results, "Output/Table_rate_ANOVAs.csv", row.names = FALSE)
+write.csv(as.data.frame(arr_summary), "Output/Table_E_summary.csv", row.names = FALSE)
+```
+
+# Part 6: Oxygen saturation quality control
+
+The reconstruction estimates saturation, rather than recovering the instrument’s exact saturation algorithm. The reconstruction uses measured oxygen concentrations (µmol/L), Garcia & Gordon (1992, 1993), seawater density from gsw, and the Weiss & Price (1980) vapor pressure equation. Salinities 41–42 slightly exceed the vapor-pressure equation fitting range (0–40). Thresholds are descriptive, not physiological critical oxygen levels. Two recordings were shorter than metadata intervals; only available measurements are summarized.
+
+```{r oxygen-inventory, eval=params$reconstruct_oxygen}
+# ============================================================
+# Oxygen saturation quality control
+# Step 1: Inventory and inspect raw incubation files
+# ============================================================
+
+# Specify the raw respiration data folder in YAML parameters
+raw_dir <- normalizePath(params$raw_dir, mustWork = TRUE)
+
+files <- list.files(
+  raw_dir,
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+# Separate biological and blank incubations
+animal_files <- files[
+  grepl("^(Bgran|Mplan|Pdarw|Tcocc)_[0-9]+_[0-9]+C\\.csv$",
+        basename(files))
+]
+
+blank_files <- files[
+  grepl("Bk", basename(files), ignore.case = TRUE)
+]
+
+other_files <- setdiff(files, c(animal_files, blank_files))
+
+cat("Total CSV files:", length(files), "\n")
+cat("Biological trials:", length(animal_files), "\n")
+cat("Blank trials:", length(blank_files), "\n")
+cat("Other files:", length(other_files), "\n")
+
+print(basename(other_files))
+
+# Count biological trials by species
+table(sub("_.*", "", basename(animal_files)))
+```
+
+```{r oxygen-unit-reader, eval=params$reconstruct_oxygen}
+# ============================================================
+# Step 2: Inspect measurement units and metadata
+# ============================================================
+
+inspect_trial <- function(f) {
+
+  d <- read.csv(
+    f,
+    skip = 1,
+    check.names = FALSE,
+    stringsAsFactors = FALSE
+  )
+
+  # Check required columns
+  required <- c(
+    "delta_t", "Value", "Temp",
+    "Salinity", "Pressure", "O2_Unit"
+  )
+
+  missing_cols <- setdiff(required, names(d))
+
+  if (length(missing_cols) > 0) {
+    stop(
+      basename(f), ": missing columns: ",
+      paste(missing_cols, collapse = ", ")
+    )
+  }
+
+  # Explicitly convert measurement columns to numeric
+  numeric_cols <- c(
+    "delta_t", "Value", "Temp",
+    "Salinity", "Pressure"
+  )
+
+  conversion_failures <- 0
+
+  for (col in numeric_cols) {
+
+    original <- d[[col]]
+
+    converted <- suppressWarnings(
+      as.numeric(trimws(as.character(original)))
+    )
+
+    bad <- !is.na(original) &
+      trimws(as.character(original)) != "" &
+      is.na(converted)
+
+    conversion_failures <- conversion_failures + sum(bad)
+
+    if (any(bad)) {
+      message(
+        basename(f), " | ", col,
+        " | Unparsed values: ",
+        paste(head(unique(original[bad]), 5),
+              collapse = ", ")
+      )
+    }
+
+    d[[col]] <- converted
+  }
+
+  # Safe summary functions
+  safe_min <- function(x) {
+    if (any(is.finite(x))) min(x, na.rm = TRUE)
+    else NA_real_
+  }
+
+  safe_max <- function(x) {
+    if (any(is.finite(x))) max(x, na.rm = TRUE)
+    else NA_real_
+  }
+
+  # Extract metadata without assuming every column exists
+  get_unit <- function(col) {
+    if (col %in% names(d)) {
+      paste(unique(d[[col]]), collapse = "; ")
+    } else {
+      NA_character_
+    }
+  }
+
+  # First O2_Unit column is the measurement unit
+  unit_col <- which(names(d) == "O2_Unit")[1]
+
+  data.frame(
+    file = basename(f),
+    species = sub("_.*", "", basename(f)),
+    nominal_temp = as.numeric(
+      sub(".*_([0-9]+)C\\.csv$", "\\1", basename(f))
+    ),
+    n_readings = nrow(d),
+    O2_unit = paste(unique(d[[unit_col]]), collapse = "; "),
+    time_unit = get_unit("Time_Unit"),
+    start_time = safe_min(d$delta_t),
+    end_time = safe_max(d$delta_t),
+    duration_min = safe_max(d$delta_t) -
+                   safe_min(d$delta_t),
+    mean_temp = mean(d$Temp, na.rm = TRUE),
+    temp_unit = get_unit("Temp_Unit"),
+    salinity_min = safe_min(d$Salinity),
+    salinity_max = safe_max(d$Salinity),
+    salinity_unit = get_unit("Salinity_Unit"),
+    pressure_min = safe_min(d$Pressure),
+    pressure_max = safe_max(d$Pressure),
+    pressure_unit = get_unit("Pressure_Unit"),
+    O2_start = d$Value[1],
+    O2_min = safe_min(d$Value),
+    O2_end = tail(d$Value, 1),
+    sensor_errors = if ("Error" %in% names(d)) {
+      sum(is.na(d$Error) | d$Error != 0)
+    } else {
+      NA_integer_
+    },
+    conversion_failures = conversion_failures,
+    missing_O2 = sum(is.na(d$Value)),
+    missing_time = sum(is.na(d$delta_t))
+  )
+}
+
+# Run across all biological trials
+o2_inventory <- do.call(
+  rbind,
+  lapply(animal_files, inspect_trial)
+)
+
+cat("Trials successfully inventoried:",
+    nrow(o2_inventory), "\n")
+write.csv(o2_inventory, "Output/Oxygen_raw_inventory.csv", row.names = FALSE)
+```
+
+```{r oxygen-unit-checks, eval=params$reconstruct_oxygen}
+# Inspect these exact unit labels before accepting reconstruction.
+# Expected physical units: umol/L, degrees Celsius, practical salinity,
+# atmospheric pressure in hPa, and elapsed time in minutes.
+# Oxygen measurement units
+table(o2_inventory$O2_unit)
+table(o2_inventory$species, o2_inventory$O2_unit)
+
+# Environmental measurement units
+table(o2_inventory$temp_unit, useNA = "ifany")
+table(o2_inventory$salinity_unit, useNA = "ifany")
+table(o2_inventory$pressure_unit, useNA = "ifany")
+table(o2_inventory$time_unit, useNA = "ifany")
+
+# Salinity and pressure settings
+table(o2_inventory$salinity_min, useNA = "ifany")
+table(o2_inventory$salinity_max, useNA = "ifany")
+table(o2_inventory$pressure_min, useNA = "ifany")
+table(o2_inventory$pressure_max, useNA = "ifany")
+
+# Incubation timing
+summary(o2_inventory[, c(
+  "n_readings",
+  "start_time",
+  "end_time",
+  "duration_min"
+)])
+
+# Oxygen measurements
+summary(o2_inventory[, c(
+  "O2_start",
+  "O2_min",
+  "O2_end"
+)])
+
+# Data quality checks
+table(o2_inventory$sensor_errors, useNA = "ifany")
+table(o2_inventory$conversion_failures)
+table(o2_inventory$missing_O2)
+table(o2_inventory$missing_time)
+
+# Identify any files with parsing issues
+subset(
+  o2_inventory,
+  conversion_failures > 0 |
+    missing_O2 > 0 |
+    missing_time > 0,
+  select = c(
+    file,
+    conversion_failures,
+    missing_O2,
+    missing_time
+  )
+)
+
+# Species-specific summaries
+by(
+  o2_inventory[, c(
+    "duration_min",
+    "salinity_min",
+    "mean_temp",
+    "O2_min"
+  )],
+  o2_inventory$species,
+  summary
+)
+```
+
+```{r oxygen-metadata, eval=params$reconstruct_oxygen}
+# ============================================================
+# Step 3: Load and validate incubation metadata
+# ============================================================
+
+metadata <- read.csv(
+  "Cnidarians_metadata.csv",
+  stringsAsFactors = FALSE
+)
+
+# Retain biological incubations
+animal_meta <- subset(metadata, Blank == 0)
+
+# Match raw filenames to metadata IDs
+raw_ids <- tools::file_path_sans_ext(
+  basename(animal_files)
+)
+
+cat("Biological metadata rows:", nrow(animal_meta), "\n")
+cat("Biological raw files:", length(raw_ids), "\n")
+cat("Duplicated metadata IDs:", 
+    sum(duplicated(animal_meta$ID)), "\n")
+
+# Check for unmatched IDs
+cat("Raw files without metadata:\n")
+print(setdiff(raw_ids, animal_meta$ID))
+
+cat("Metadata IDs without raw files:\n")
+print(setdiff(animal_meta$ID, raw_ids))
+stopifnot(length(raw_ids) == 260, !anyDuplicated(raw_ids),
+          !anyDuplicated(animal_meta$ID), setequal(raw_ids, animal_meta$ID))
+
+# Arrange metadata in the same order as raw files
+animal_meta <- animal_meta[
+  match(raw_ids, animal_meta$ID), 
+]
+
+# Convert incubation start and stop times
+animal_meta$start_datetime <- as.POSIXct(
+  paste(animal_meta$Date, animal_meta$Start.time),
+  format = "%m/%d/%y %H:%M:%S",
+  tz = "UTC"
+)
+
+animal_meta$stop_datetime <- as.POSIXct(
+  paste(animal_meta$Date, animal_meta$Stop.Time),
+  format = "%m/%d/%y %H:%M:%S",
+  tz = "UTC"
+)
+
+# Calculate measurement duration
+animal_meta$measurement_duration_min <- as.numeric(
+  difftime(
+    animal_meta$stop_datetime,
+    animal_meta$start_datetime,
+    units = "mins"
+  )
+)
+
+# Check for invalid timestamps
+cat("Missing start times:",
+    sum(is.na(animal_meta$start_datetime)), "\n")
+
+cat("Missing stop times:",
+    sum(is.na(animal_meta$stop_datetime)), "\n")
+
+cat("Non-positive durations:",
+    sum(animal_meta$measurement_duration_min <= 0,
+        na.rm = TRUE), "\n")
+stopifnot(all(is.finite(animal_meta$measurement_duration_min)),
+          all(animal_meta$measurement_duration_min > 0))
+
+# Summarize measurement durations
+summary(animal_meta$measurement_duration_min)
+
+by(
+  animal_meta$measurement_duration_min,
+  animal_meta$Species,
+  summary
+)
+
+# Expected salinity settings
+expected_salinity <- c(
+  Bgran = 41,
+  Mplan = 42,
+  Pdarw = 39,
+  Tcocc = 40
+)
+
+animal_meta$expected_salinity <- unname(
+  expected_salinity[animal_meta$Species]
+)
+```
+
+
+```{r oxygen-window-check, eval=params$reconstruct_oxygen}
+# ============================================================
+# Step 4: Validate measurement windows and sensor records
+# ============================================================
+
+# ============================================================
+# Step 4c: Final raw data reader
+# ============================================================
+
+read_o2_trial <- function(f) {
+
+  d <- read.csv(
+    f,
+    skip = 1,
+    check.names = FALSE,
+    stringsAsFactors = FALSE,
+    colClasses = "character"
+  )
+
+  # Identify valid date formats
+  short_year <- grepl(
+    "^\\d{1,2}/\\d{1,2}/\\d{2}$", d$Date
+  )
+
+  long_year <- grepl(
+    "^\\d{1,2}/\\d{1,2}/\\d{4}$", d$Date
+  )
+
+  d$datetime <- as.POSIXct(
+    rep(NA_character_, nrow(d)), tz = "UTC"
+  )
+
+  d$datetime[short_year] <- as.POSIXct(
+    paste(d$Date[short_year], d$Time[short_year]),
+    format = "%m/%d/%y %H:%M:%S",
+    tz = "UTC"
+  )
+
+  d$datetime[long_year] <- as.POSIXct(
+    paste(d$Date[long_year], d$Time[long_year]),
+    format = "%m/%d/%Y %H:%M:%S",
+    tz = "UTC"
+  )
+
+  # Convert measurement fields
+  for (col in c(
+    "delta_t", "Value", "Temp",
+    "Salinity", "Pressure", "Error"
+  )) {
+    d[[col]] <- suppressWarnings(
+      as.numeric(d[[col]])
+    )
+  }
+
+  # Remove export footers and entirely empty records
+  empty_record <- is.na(d$Value) &
+    is.na(d$Temp) &
+    is.na(d$Salinity) &
+    is.na(d$Pressure)
+
+  d <- d[!is.na(d$datetime) & !empty_record, ]
+
+  d <- d[order(d$datetime), ]
+
+  if (nrow(d) == 0) {
+    stop("No valid records in ", basename(f))
+  }
+
+  d
+}
+
+# Validate the available recording against the metadata interval.
+check_window <- function(i) {
+  d <- read_o2_trial(animal_files[i])
+  m <- animal_meta[i, ]
+  w <- d[d$datetime >= m$start_datetime & d$datetime <= m$stop_datetime, ]
+  data.frame(
+    ID = m$ID, species = m$Species, nominal_temp = m$Temp.Cat,
+    metadata_start = m$start_datetime, metadata_stop = m$stop_datetime,
+    recorded_start = min(d$datetime), recorded_stop = max(d$datetime),
+    metadata_duration = m$measurement_duration_min,
+    recorded_duration = as.numeric(difftime(max(d$datetime), min(d$datetime), units = "mins")),
+    start_offset_sec = as.numeric(difftime(min(d$datetime), m$start_datetime, units = "secs")),
+    stop_offset_sec = as.numeric(difftime(max(d$datetime), m$stop_datetime, units = "secs")),
+    n_full = nrow(d), n_window = nrow(w),
+    missing_O2 = sum(is.na(w$Value)), missing_temp = sum(is.na(w$Temp)),
+    missing_salinity = sum(is.na(w$Salinity)), missing_pressure = sum(is.na(w$Pressure)),
+    sensor_errors = sum(is.na(w$Error) | w$Error != 0),
+    salinity_matches = all(!is.na(w$Salinity) & w$Salinity == m$expected_salinity)
+  )
+}
+
+# Validate all recording windows
+window_check <- do.call(
+  rbind,
+  lapply(seq_along(animal_files), check_window)
+)
+
+cat("Trials checked:", nrow(window_check), "\n")
+cat("Empty recordings:", sum(window_check$n_full == 0), "\n")
+cat("Empty measurement windows:",
+    sum(window_check$n_window == 0), "\n")
+
+# Remaining timing discrepancies
+subset(
+  window_check,
+  abs(start_offset_sec) > 2 |
+    abs(stop_offset_sec) > 2,
+  select = c(
+    ID,
+    metadata_duration,
+    recorded_duration,
+    start_offset_sec,
+    stop_offset_sec,
+    n_window
+  )
+)
+
+# Remaining measurement quality issues
+quality_issues <- subset(
+  window_check,
+  missing_O2 > 0 |
+    missing_temp > 0 |
+    missing_salinity > 0 |
+    missing_pressure > 0 |
+    sensor_errors > 0 |
+    !salinity_matches
+)
+
+print(quality_issues, row.names = FALSE)
+stopifnot(all(window_check$n_window > 0), nrow(quality_issues) == 0)
+write.csv(window_check, "Output/Oxygen_window_QC.csv", row.names = FALSE)
+
+# Specifically inspect the longest metadata interval
+window_check[
+  which.max(window_check$metadata_duration),
+]
+```
+
+
+```{r oxygen-solubility, eval=params$reconstruct_oxygen}
+# ============================================================
+# Step 5a: Oxygen solubility and saturation conversion
+# ============================================================
+
+oxygen_saturation <- function(O2, temp, salinity, pressure) {
+
+  # Ensure all inputs have equal lengths
+  n <- max(
+    length(O2),
+    length(temp),
+    length(salinity),
+    length(pressure)
+  )
+
+  stopifnot(
+    all(c(length(O2), length(temp),
+          length(salinity), length(pressure)) %in% c(1, n))
+  )
+
+  O2 <- rep_len(O2, n)
+  temp <- rep_len(temp, n)
+  salinity <- rep_len(salinity, n)
+  pressure <- rep_len(pressure, n)
+
+  # Oxygen solubility (umol/kg)
+  solubility_kg <- gsw::gsw_O2sol_SP_pt(
+    SP = salinity,
+    pt = temp
+  )
+
+  # Reference-composition salinity
+  SA <- gsw::gsw_SR_from_SP(salinity)
+
+  # Conservative Temperature
+  CT <- gsw::gsw_CT_from_t(
+    SA = SA,
+    t = temp,
+    p = rep(0, n)
+  )
+
+  # Seawater density (kg/m3)
+  density <- gsw::gsw_rho(
+    SA = SA,
+    CT = CT,
+    p = rep(0, n)
+  )
+
+  # Oxygen solubility (umol/L)
+  solubility_L <- solubility_kg * density / 1000
+
+  # Seawater water vapor pressure (hPa)
+  TK <- temp + 273.15
+
+  vapor_pressure <- 1013.25 * exp(
+    24.4543 -
+      67.4509 * (100 / TK) -
+      4.8489 * log(TK / 100) -
+      0.000544 * salinity
+  )
+
+  # Atmospheric pressure correction
+  pressure_factor <- (
+    pressure - vapor_pressure
+  ) / (
+    1013.25 - vapor_pressure
+  )
+
+  equilibrium_O2 <- solubility_L * pressure_factor
+
+  saturation <- 100 * O2 / equilibrium_O2
+
+  stopifnot(
+    length(saturation) == n,
+    all(is.finite(saturation)),
+    all(equilibrium_O2 > 0)
+  )
+
+  saturation
+}
+```
+
+
+
+```{r oxygen-trial-summary, eval=params$reconstruct_oxygen}
+# ============================================================
+# Step 5b: Trial-level oxygen saturation assessment
+# ============================================================
+
+summarize_o2_trial <- function(i) {
+
+  d <- read_o2_trial(animal_files[i])
+  m <- animal_meta[i, ]
+
+  # Validate the metadata-defined window before the full-recording check.
+  in_window <- d$datetime >= m$start_datetime & d$datetime <= m$stop_datetime
+  stopifnot(any(in_window))
+  w_check <- d[in_window, ]
+  stopifnot(all(is.finite(w_check$Value)), all(is.finite(w_check$Temp)),
+            all(is.finite(w_check$Salinity)), all(is.finite(w_check$Pressure)),
+            all(!is.na(w_check$Error) & w_check$Error == 0))
+
+  # Calculate saturation for each recorded measurement.
+  # Retain the strict full-recording check; do not silently omit readings.
+  d$O2_sat <- oxygen_saturation(
+    O2 = d$Value,
+    temp = d$Temp,
+    salinity = d$Salinity,
+    pressure = d$Pressure
+  )
+
+  # Select measurements within metadata interval
+  w <- d[
+    d$datetime >= m$start_datetime &
+      d$datetime <= m$stop_datetime,
+  ]
+
+  # Stop rather than silently discard invalid measurements
+  if (
+    nrow(w) == 0 ||
+    any(!is.finite(w$O2_sat)) ||
+    any(is.na(w$Error) | w$Error != 0)
+  ) {
+    stop("Review measurement quality in ", m$ID)
+  }
+
+  data.frame(
+    ID = m$ID,
+    species = m$Species,
+    nominal_temp = m$Temp.Cat,
+
+    n_readings = nrow(w),
+
+    duration_min = as.numeric(
+      difftime(
+        max(w$datetime),
+        min(w$datetime),
+        units = "mins"
+      )
+    ),
+
+    mean_temp = mean(w$Temp),
+    salinity = mean(w$Salinity),
+    mean_pressure = mean(w$Pressure),
+
+    O2_start_umol_L = w$Value[1],
+    O2_min_umol_L = min(w$Value),
+    O2_end_umol_L = tail(w$Value, 1),
+
+    sat_start = w$O2_sat[1],
+    sat_min = min(w$O2_sat),
+    sat_mean = mean(w$O2_sat),
+    sat_end = tail(w$O2_sat, 1),
+
+    # Secondary check across full available recording
+    sat_min_full = min(d$O2_sat),
+
+    # Proportion of readings below 80% saturation
+    pct_readings_below80 = 100 * mean(w$O2_sat < 80),
+
+    # Threshold indicators
+    maintained80 = all(w$O2_sat >= 80),
+    maintained70 = all(w$O2_sat >= 70),
+    maintained60 = all(w$O2_sat >= 60),
+    maintained50 = all(w$O2_sat >= 50)
+  )
+}
+
+o2_results <- do.call(
+  rbind,
+  lapply(seq_along(animal_files), summarize_o2_trial)
+)
+
+cat("Biological trials analyzed:",
+    nrow(o2_results), "\n")
+
+stopifnot(nrow(o2_results) == 260)
+write.csv(o2_results, "Output/Oxygen_saturation_QC.csv", row.names = FALSE)
+```
+
+
+```{r oxygen-load-summary}
+if (!params$reconstruct_oxygen) {
+  if (!file.exists("Output/Oxygen_saturation_QC.csv")) {
+    stop("Supply Output/Oxygen_saturation_QC.csv from the original analysis, or enable reconstruct_oxygen with raw files available.")
+  }
+  o2_results <- read.csv("Output/Oxygen_saturation_QC.csv")
+}
+stopifnot(nrow(o2_results) == 260, !anyDuplicated(o2_results$ID))
+```
+
+## Incubation duration and relative oxygen depletion
+
+Metadata durations describe intended measurement windows; available recording durations can differ. Relative depletion uses the first and last available concentration readings, not minimum saturation or maximum depletion. Only biological trials are included; 38°C is represented only by T. coccinea.
+
+```{r incubation-duration-and-depletion}
+inc_meta <- read.csv("Cnidarians_metadata.csv", stringsAsFactors = FALSE) %>%
+  filter(Blank == 0)
+stopifnot(nrow(inc_meta) == 260, !anyDuplicated(inc_meta$ID),
+          setequal(inc_meta$ID, o2_results$ID))
+inc_meta <- inc_meta %>% mutate(
+  start_datetime = as.POSIXct(paste(Date, Start.time), format = "%m/%d/%y %H:%M:%S", tz = "UTC"),
+  stop_datetime = as.POSIXct(paste(Date, Stop.Time), format = "%m/%d/%y %H:%M:%S", tz = "UTC"),
+  incubation_min = as.numeric(difftime(stop_datetime, start_datetime, units = "mins")))
+stopifnot(all(is.finite(inc_meta$incubation_min)), all(inc_meta$incubation_min > 0))
+incubation_summary <- inc_meta %>% summarise(n = n(), mean_min = mean(incubation_min),
+  sd_min = sd(incubation_min), median_min = median(incubation_min),
+  min_min = min(incubation_min), max_min = max(incubation_min))
+print(incubation_summary)
+print(count(inc_meta, Species, Temp.Cat))
+stopifnot(!any(inc_meta$Species == "Bgran" & inc_meta$Temp.Cat == 38))
+stopifnot(all(is.finite(o2_results$O2_start_umol_L)), all(o2_results$O2_start_umol_L > 0),
+          all(is.finite(o2_results$O2_end_umol_L)))
+o2_depletion <- o2_results %>% mutate(pct_O2_reduction = 100 *
+  (O2_start_umol_L - O2_end_umol_L) / O2_start_umol_L)
+depletion_by_species <- o2_depletion %>% group_by(species) %>% summarise(
+  n = n(), mean_reduction = mean(pct_O2_reduction), median_reduction = median(pct_O2_reduction),
+  min_reduction = min(pct_O2_reduction), max_reduction = max(pct_O2_reduction), .groups = "drop")
+depletion_summary <- o2_depletion %>% summarise(n = n(), mean_reduction = mean(pct_O2_reduction),
+  median_reduction = median(pct_O2_reduction), n_within12 = sum(pct_O2_reduction <= 12),
+  pct_within12 = 100 * mean(pct_O2_reduction <= 12), n_within20 = sum(pct_O2_reduction <= 20),
+  pct_within20 = 100 * mean(pct_O2_reduction <= 20))
+primary_o2_check <- o2_results %>% filter(nominal_temp >= 20, nominal_temp <= 32) %>% summarise(
+  n = n(), n_at_or_above70 = sum(sat_min >= 70), n_below70 = sum(sat_min < 70),
+  pct_at_or_above70 = 100 * mean(sat_min >= 70), n_missing = sum(is.na(sat_min)))
+print(depletion_by_species)
+print(depletion_summary)
+print(primary_o2_check)
+# Compare with the verified manuscript values; stop on discrepancies.
+stopifnot(abs(incubation_summary$median_min - 16.875) < 1e-6,
+          depletion_summary$n_within12 == 178, depletion_summary$n_within20 == 248,
+          primary_o2_check$n == 179, primary_o2_check$n_at_or_above70 == 146,
+          primary_o2_check$n_missing == 0)
+stopifnot(
+  round(depletion_summary$median_reduction, 1) == 9.5,
+  round(depletion_summary$pct_within20, 1) == 95.4,
+  round(min(o2_results$sat_min), 1) == 11.1,
+  round(max(o2_results$sat_min), 1) == 96.2,
+  round(median(o2_results$sat_min), 1) == 76.8,
+  round(primary_o2_check$pct_at_or_above70, 1) == 81.6
+)
+write.csv(incubation_summary, "Output/Incubation_duration_summary.csv", row.names = FALSE)
+write.csv(depletion_summary, "Output/Oxygen_relative_depletion_summary.csv", row.names = FALSE)
+write.csv(depletion_by_species, "Output/Oxygen_relative_depletion_by_species.csv", row.names = FALSE)
+write.csv(primary_o2_check, "Output/Oxygen_primary_70pct_check.csv", row.names = FALSE)
+```
+
+```{r oxygen-summary}
+# ============================================================
+# Step 6: Summarize oxygen saturation results
+# ============================================================
+
+summarize_saturation <- function(d) {
+
+  data.frame(
+    n_trials = nrow(d),
+
+    lowest_saturation = min(d$sat_min),
+    highest_minimum = max(d$sat_min),
+
+    mean_minimum = mean(d$sat_min),
+    median_minimum = median(d$sat_min),
+
+    n_above80 = sum(d$maintained80),
+    pct_above80 = 100 * mean(d$maintained80),
+
+    n_above70 = sum(d$maintained70),
+    pct_above70 = 100 * mean(d$maintained70),
+
+    n_above60 = sum(d$maintained60),
+    pct_above60 = 100 * mean(d$maintained60),
+
+    n_above50 = sum(d$maintained50),
+    pct_above50 = 100 * mean(d$maintained50)
+  )
+}
+
+# Overall summary
+o2_overall <- summarize_saturation(o2_results)
+
+print(round(o2_overall, 2))
+
+# Species-specific summaries
+o2_by_species <- do.call(
+  rbind,
+  lapply(
+    split(o2_results, o2_results$species),
+    summarize_saturation
+  )
+)
+
+print(round(o2_by_species, 2))
+
+# Number of trials below 80% by species and temperature
+with(
+  subset(o2_results, !maintained80),
+  table(species, nominal_temp)
+)
+
+# Identify trials with the lowest oxygen saturation
+lowest_trials <- o2_results[
+  order(o2_results$sat_min),
+  c(
+    "ID",
+    "species",
+    "nominal_temp",
+    "sat_start",
+    "sat_min",
+    "sat_mean",
+    "sat_end",
+    "pct_readings_below80"
+  )
+]
+
+head(lowest_trials, 20)
+
+# Compare full recordings with selected measurement windows
+summary(
+  o2_results$sat_min - o2_results$sat_min_full
+)
+```
+
+
+```{r oxygen-thresholds}
+# ============================================================
+# Step 7: Initial versus minimum oxygen saturation
+# ============================================================
+
+threshold_summary <- do.call(
+  rbind,
+  lapply(c(80, 70, 60, 50, 40, 30, 20), function(x) {
+
+    data.frame(
+      threshold = x,
+
+      maintained = sum(o2_results$sat_min >= x),
+
+      started_below = sum(o2_results$sat_start < x),
+
+      crossed_during = sum(
+        o2_results$sat_start >= x &
+          o2_results$sat_min < x
+      ),
+
+      total_below = sum(o2_results$sat_min < x)
+    )
+  })
+)
+
+print(threshold_summary)
+
+# Species- and temperature-specific oxygen conditions
+
+o2_temperature_summary <- o2_results %>%
+  group_by(species, nominal_temp) %>%
+  summarise(
+    n = n(),
+    mean_start = mean(sat_start),
+    mean_min = mean(sat_min),
+    mean_sat = mean(sat_mean),
+    lowest_sat = min(sat_min),
+    n_start_below80 = sum(sat_start < 80),
+    n_min_below80 = sum(sat_min < 80),
+    n_min_below50 = sum(sat_min < 50),
+    .groups = "drop"
+  )
+
+print(
+  as.data.frame(o2_temperature_summary),
+  digits = 4,
+  row.names = FALSE
+)
+```
+
+
+```{r oxygen-respiration-input}
+# ============================================================
+# Step 8a: Join oxygen saturation and respiration data
+# ============================================================
+
+
+resp_qc <- read.csv(
+  "Output/Photo.R_full.csv",
+  stringsAsFactors = FALSE
+)
+
+# Inspect available identifiers
+names(resp_qc)
+head(resp_qc)
+```
+
+```{r oxygen-join}
+resp_qc <- resp_qc %>%
+  mutate(
+    ID = paste0(individual.ID, "_", Temp.Cat, "C")
+  )
+
+# Validate identifiers before joining
+stopifnot(
+  !anyDuplicated(resp_qc$ID),
+  !anyDuplicated(o2_results$ID)
+)
+
+# Check unmatched trials
+setdiff(resp_qc$ID, o2_results$ID)
+setdiff(o2_results$ID, resp_qc$ID)
+stopifnot(setequal(o2_results$ID, resp_qc$ID))
+
+# Join respiration and oxygen data
+o2_resp <- resp_qc %>%
+  left_join(
+    o2_results %>%
+      select(
+        ID,
+        sat_start,
+        sat_min,
+        sat_mean,
+        sat_end
+      ),
+    by = "ID"
+  )
+
+# Validate joined dataset
+cat("Joined observations:", nrow(o2_resp), "\n")
+cat("Missing saturation:", sum(is.na(o2_resp$sat_start)), "\n")
+
+stopifnot(
+  nrow(o2_resp) == 260,
+  all(is.finite(o2_resp$sat_start)),
+  all(is.finite(o2_resp$sat_min)),
+  all(is.finite(o2_resp$sat_mean)),
+  all(is.finite(o2_resp$sat_end)),
+  all(is.finite(o2_resp$umol.cm2.hr)),
+  all(o2_resp$umol.cm2.hr > 0)
+)
+```
+
+```{r oxygen-raw-plot}
+# ============================================================
+# Step 8b: Visual diagnostic
+# ============================================================
+
+o2_resp <- o2_resp %>%
+  mutate(
+    Species = factor(
+      Species,
+      levels = c("Pdarw", "Mplan", "Bgran", "Tcocc")
+    ),
+    log_resp = log(umol.cm2.hr)
+  )
+
+p_o2_raw <- ggplot(
+  o2_resp,
+  aes(
+    x = sat_start,
+    y = umol.cm2.hr,
+    color = factor(Temp.Cat)
+  )
+) +
+  geom_point(size = 2.5, alpha = 0.75) +
+  facet_wrap(~ Species, scales = "free_y") +
+  labs(
+    x = "Initial oxygen saturation (%)",
+    y = expression(
+      Respiration~(mu*mol~O[2]~g^{-1}~h^{-1})
+    ),
+    color = "Temperature (°C)"
+  ) +
+  theme_classic(base_size = 12)
+
+p_o2_raw
+```
+
+```{r oxygen-centering}
+# ============================================================
+# Step 8c: Within-treatment centering
+# ============================================================
+
+o2_resp <- o2_resp %>%
+  group_by(Species, Temp.Cat) %>%
+  mutate(
+    sat_start_centered = sat_start - mean(sat_start),
+
+    log_resp_centered = log_resp - mean(log_resp),
+
+    # Express oxygen differences per 10 percentage points
+    sat_start_centered10 = sat_start_centered / 10
+  ) %>%
+  ungroup()
+
+# Separate primary Arrhenius temperature range
+o2_resp_primary <- o2_resp %>%
+  filter(Temp.Cat >= 20, Temp.Cat <= 32)
+
+cat("Primary-range observations:",
+    nrow(o2_resp_primary), "\n")
+```
+
+```{r oxygen-centered-plot}
+# ============================================================
+# Step 8d: Within-treatment visual diagnostic
+# ============================================================
+
+p_o2_centered <- ggplot(
+  o2_resp_primary,
+  aes(
+    x = sat_start_centered,
+    y = log_resp_centered
+  )
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dotted",
+    color = "grey60"
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dotted",
+    color = "grey60"
+  ) +
+  geom_point(
+    aes(color = factor(Temp.Cat)),
+    size = 2.5,
+    alpha = 0.75
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = FALSE,
+    color = "black"
+  ) +
+  facet_wrap(~ Species) +
+  labs(
+    x = "Initial oxygen saturation deviation (percentage points)",
+    y = "Log respiration deviation",
+    color = "Temperature (°C)"
+  ) +
+  theme_classic(base_size = 12)
+
+p_o2_centered
+```
+
+
+```{r oxygen-primary-model}
+# ============================================================
+# Step 8e: Exploratory mixed-effects diagnostic
+# ============================================================
+
+
+o2_resp_primary <- o2_resp_primary %>%
+  mutate(
+    treatment = interaction(
+      Species, Temp.Cat, drop = TRUE
+    ),
+    individual = interaction(
+      Species, individual.ID, drop = TRUE
+    )
+  )
+
+# Model without oxygen saturation
+m_o2_null <- lmer(
+  log_resp ~ treatment +
+    (1 | individual),
+  data = o2_resp_primary,
+  REML = FALSE
+)
+
+# Model with species-specific oxygen associations
+m_o2_full <- lmer(
+  log_resp ~ treatment +
+    Species:sat_start_centered10 +
+    (1 | individual),
+  data = o2_resp_primary,
+  REML = FALSE
+)
+
+# Model comparison
+anova(m_o2_null, m_o2_full)
+
+# Estimated coefficients
+summary(m_o2_full)
+
+# Check for singular fits
+isSingular(m_o2_null)
+isSingular(m_o2_full)
+```
+
+```{r oxygen-primary-effects}
+# Extract species-specific oxygen coefficients
+o2_coef <- as.data.frame(
+  coef(summary(m_o2_full))
+)
+
+o2_coef$term <- rownames(o2_coef)
+
+o2_effects <- o2_coef[
+  grepl("sat_start_centered10", o2_coef$term),
+]
+
+# Approximate 95% Wald confidence intervals
+o2_effects$lower <- o2_effects$Estimate -
+  1.96 * o2_effects$`Std. Error`
+
+o2_effects$upper <- o2_effects$Estimate +
+  1.96 * o2_effects$`Std. Error`
+
+# Convert log-scale coefficients to percentage differences
+o2_effects$pct_change <- 100 * (
+  exp(o2_effects$Estimate) - 1
+)
+
+o2_effects$pct_lower <- 100 * (
+  exp(o2_effects$lower) - 1
+)
+
+o2_effects$pct_upper <- 100 * (
+  exp(o2_effects$upper) - 1
+)
+
+print(
+  o2_effects[, c(
+    "term",
+    "Estimate",
+    "Std. Error",
+    "pct_change",
+    "pct_lower",
+    "pct_upper"
+  )],
+  row.names = FALSE
+)
+```
+
+
+```{r oxygen-full-model}
+# ============================================================
+# Step 8f: Oxygen diagnostic across all temperatures
+# ============================================================
+
+o2_resp_full <- o2_resp %>%
+  mutate(
+    treatment = interaction(
+      Species, Temp.Cat, drop = TRUE
+    ),
+    individual = interaction(
+      Species, individual.ID, drop = TRUE
+    )
+  )
+
+# Null model
+m_o2_all_null <- lmer(
+  log_resp ~ treatment +
+    (1 | individual),
+  data = o2_resp_full,
+  REML = FALSE
+)
+
+# Species-specific oxygen associations
+m_o2_all_full <- lmer(
+  log_resp ~ treatment +
+    Species:sat_start_centered10 +
+    (1 | individual),
+  data = o2_resp_full,
+  REML = FALSE
+)
+
+# Compare models
+anova(m_o2_all_null, m_o2_all_full)
+
+# Check singularity
+isSingular(m_o2_all_null)
+isSingular(m_o2_all_full)
+
+# Extract oxygen coefficients
+o2_all_coef <- as.data.frame(
+  coef(summary(m_o2_all_full))
+)
+
+o2_all_coef$term <- rownames(o2_all_coef)
+
+o2_all_effects <- o2_all_coef[
+  grepl("sat_start_centered10", o2_all_coef$term),
+]
+
+# Convert to percentage differences
+o2_all_effects$pct_change <- 100 * (
+  exp(o2_all_effects$Estimate) - 1
+)
+
+o2_all_effects$pct_lower <- 100 * (
+  exp(o2_all_effects$Estimate -
+        1.96 * o2_all_effects$`Std. Error`) - 1
+)
+
+o2_all_effects$pct_upper <- 100 * (
+  exp(o2_all_effects$Estimate +
+        1.96 * o2_all_effects$`Std. Error`) - 1
+)
+
+print(
+  o2_all_effects[, c(
+    "term",
+    "Estimate",
+    "Std. Error",
+    "pct_change",
+    "pct_lower",
+    "pct_upper"
+  )],
+  row.names = FALSE
+)
+
+# Basic residual diagnostics
+par(mfrow = c(2, 2))
+
+plot(fitted(m_o2_full), resid(m_o2_full),
+     main = "20–32°C: residuals vs fitted")
+abline(h = 0, lty = 2)
+
+qqnorm(resid(m_o2_full),
+       main = "20–32°C: residual normality")
+qqline(resid(m_o2_full))
+
+plot(fitted(m_o2_all_full), resid(m_o2_all_full),
+     main = "All temperatures: residuals vs fitted")
+abline(h = 0, lty = 2)
+
+qqnorm(resid(m_o2_all_full),
+       main = "All temperatures: residual normality")
+qqline(resid(m_o2_all_full))
+
+par(mfrow = c(1, 1))
+```
+
+
+## Oxygen summary and Table S5 export
+
+```{r oxygen-export}
+primary_o2 <- subset(o2_results, nominal_temp >= 20 & nominal_temp <= 32)
+stopifnot(nrow(primary_o2) == 179)
+primary_thresholds <- do.call(rbind, lapply(c(80, 75, 70, 65, 60, 50), function(x) {
+  data.frame(threshold = x, n_maintained = sum(primary_o2$sat_min >= x),
+             total = nrow(primary_o2), percentage = 100 * mean(primary_o2$sat_min >= x))
+}))
+print(primary_thresholds)
+table_s5 <- bind_rows(
+  mutate(o2_effects, temperature_range = "20–32°C"),
+  mutate(o2_all_effects, temperature_range = "Full range")
+) %>% select(temperature_range, term, pct_change, pct_lower, pct_upper)
+stopifnot(nrow(o2_effects) == 4, nrow(o2_all_effects) == 4,
+          nrow(table_s5) == 8, all(is.finite(table_s5$pct_change)),
+          all(is.finite(table_s5$pct_lower)), all(is.finite(table_s5$pct_upper)),
+          nobs(m_o2_null) == 179, nobs(m_o2_full) == 179,
+          nobs(m_o2_all_null) == 260, nobs(m_o2_all_full) == 260)
+print(table_s5)
+write.csv(table_s5, "Output/Table_S5_oxygen_associations.csv", row.names = FALSE)
+write.csv(primary_thresholds, "Output/Oxygen_primary_thresholds.csv", row.names = FALSE)
+write.csv(threshold_summary, "Output/Oxygen_saturation_thresholds.csv", row.names = FALSE)
+write.csv(o2_temperature_summary, "Output/Oxygen_saturation_by_temperature.csv", row.names = FALSE)
+write.csv(o2_effects, "Output/Oxygen_respiration_20_32C.csv", row.names = FALSE)
+write.csv(o2_all_effects, "Output/Oxygen_respiration_all_temperatures.csv", row.names = FALSE)
+```
+
+```{r oxygen-model-export}
+saveRDS(list(primary_null = m_o2_null, primary_full = m_o2_full,
+             all_null = m_o2_all_null, all_full = m_o2_all_full),
+        "Output/Oxygen_diagnostic_models.rds")
+```
+
+## Oxygen diagnostic figures
+
+These exploratory figures are provided for methodological transparency, not as additional manuscript figures. The 70% saturation and 20% depletion benchmarks are descriptive, not established physiological thresholds. The 12% depletion line indicates the experimental target. The centered plot shows descriptive linear trends, not mixed-effects model predictions.
+
+```{r oxygen-diagnostic-figures}
+dir.create("Figures/Oxygen_diagnostics", recursive = TRUE, showWarnings = FALSE)
+
+o2_plot_data <- o2_depletion %>%
+  mutate(species = factor(species, levels = sp_order))
+
+p_o2_min <- ggplot(o2_plot_data,
+                   aes(nominal_temp, sat_min, color = species)) +
+  geom_hline(yintercept = 70, linetype = "dashed", color = "grey50") +
+  geom_vline(xintercept = 32, linetype = "dotted", color = "grey50") +
+  geom_point(position = position_jitter(width = 0.25, height = 0, seed = 123),
+             size = 2, alpha = 0.75) +
+  facet_wrap(~ species, labeller = as_labeller(sp_names)) +
+  scale_color_manual(values = sp_colors) +
+  scale_x_continuous(breaks = c(20, 24, 28, 30, 32, 34, 36, 38)) +
+  labs(x = "Experimental temperature (°C)", y = "Minimum oxygen saturation (%)") +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "none", strip.background = element_blank(),
+        strip.text = element_text(face = "italic"))
+
+p_o2_depletion <- ggplot(o2_plot_data,
+                         aes(pct_O2_reduction, fill = species)) +
+  geom_histogram(binwidth = 2, boundary = 0, color = "white", linewidth = 0.2) +
+  geom_vline(xintercept = 12, linetype = "dashed", color = "grey30") +
+  geom_vline(xintercept = 20, linetype = "dotted", color = "grey30") +
+  facet_wrap(~ species, labeller = as_labeller(sp_names)) +
+  scale_fill_manual(values = sp_colors) +
+  labs(x = "Relative oxygen depletion (%)", y = "Number of incubations") +
+  theme_classic(base_size = 11) +
+  theme(legend.position = "none", strip.background = element_blank(),
+        strip.text = element_text(face = "italic"))
+
+print(p_o2_min)
+print(p_o2_depletion)
+
+oxygen_plots <- list(Minimum_O2_saturation = p_o2_min,
+                     Relative_O2_depletion = p_o2_depletion,
+                     Initial_O2_respiration = p_o2_raw,
+                     Centered_O2_respiration = p_o2_centered)
+for (nm in names(oxygen_plots)) {
+  ggsave(file.path("Figures/Oxygen_diagnostics", paste0(nm, ".png")),
+         plot = oxygen_plots[[nm]], width = 180, height = 135,
+         units = "mm", dpi = 300, bg = "white")
+}
+
+# Save the existing residual diagnostics as well.
+save_oxygen_residuals <- function() {
+  png("Figures/Oxygen_diagnostics/Oxygen_model_residuals.png",
+      width = 180, height = 135, units = "mm", res = 300)
+  on.exit(dev.off())
+  par(mfrow = c(2, 2))
+  plot(fitted(m_o2_full), resid(m_o2_full), main = "20–32°C: residuals vs fitted")
+  abline(h = 0, lty = 2)
+  qqnorm(resid(m_o2_full), main = "20–32°C: residual normality")
+  qqline(resid(m_o2_full))
+  plot(fitted(m_o2_all_full), resid(m_o2_all_full), main = "All temperatures: residuals vs fitted")
+  abline(h = 0, lty = 2)
+  qqnorm(resid(m_o2_all_full), main = "All temperatures: residual normality")
+  qqline(resid(m_o2_all_full))
+}
+save_oxygen_residuals()
+```
+
+## Additional oxygen quality-control outputs
+
+```{r oxygen-additional-exports}
+write.csv(o2_overall, "Output/Oxygen_saturation_overall.csv", row.names = FALSE)
+write.csv(tibble::rownames_to_column(o2_by_species, "species"),
+          "Output/Oxygen_saturation_by_species.csv", row.names = FALSE)
+write.csv(o2_depletion, "Output/Oxygen_relative_depletion_trials.csv", row.names = FALSE)
+write.csv(o2_resp, "Output/Oxygen_respiration_joined.csv", row.names = FALSE)
+
+oxygen_model_comparisons <- bind_rows(
+  as.data.frame(anova(m_o2_null, m_o2_full)) %>%
+    tibble::rownames_to_column("model") %>% mutate(temperature_range = "20–32°C"),
+  as.data.frame(anova(m_o2_all_null, m_o2_all_full)) %>%
+    tibble::rownames_to_column("model") %>% mutate(temperature_range = "Full range")
+)
+write.csv(oxygen_model_comparisons, "Output/Oxygen_model_comparisons.csv", row.names = FALSE)
+
+oxygen_models <- list(primary_null = m_o2_null, primary_full = m_o2_full,
+                      all_null = m_o2_all_null, all_full = m_o2_all_full)
+oxygen_model_diagnostics <- bind_rows(lapply(names(oxygen_models), function(nm) {
+  m <- oxygen_models[[nm]]
+  data.frame(model = nm, singular = isSingular(m), n_observations = nobs(m),
+             optimizer_code = paste(m@optinfo$conv$opt, collapse = "; "),
+             convergence_messages = paste(m@optinfo$conv$lme4$messages, collapse = "; "))
+}))
+print(oxygen_model_diagnostics)
+write.csv(oxygen_model_diagnostics, "Output/Oxygen_model_diagnostics.csv", row.names = FALSE)
+if (any(oxygen_model_diagnostics$singular) ||
+    any(nzchar(oxygen_model_diagnostics$convergence_messages))) {
+  warning("Review oxygen model diagnostics before interpreting Table S5.")
+}
+```
+
+# Computational environment
+
+The analyses were conducted using R 4.2.2. Oxygen saturation
+calculations used gsw version 1.1-1. Historical respiration-rate
+processing used LoLinR version 0.0.0.9000, GitHub commit
+`2f30b80cfd7891690ec4d8395aa6db5baa5e7038`
+(colin-olito/LoLinR).
+
+The following installation command is provided for reproducibility
+of the optional historical respiration-processing workflow.
+It is disabled by default to avoid modifying the existing
+computational environment.
+
+```{r lolinr-install-reference, eval=FALSE}
+remotes::install_github(
+  "colin-olito/LoLinR",
+  ref = "2f30b80cfd7891690ec4d8395aa6db5baa5e7038",
+  upgrade = "never"
+)
+```
+
+The following records the installed versions of key analytical
+packages and exports the computational environment information.
+
+```{r session-info}
+for (pkg in c("LoLinR", "gsw", "lme4")) {
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    cat(pkg, ":", as.character(packageVersion(pkg)), "\n")
+  } else {
+    cat(pkg, ": not installed\n")
+  }
+}
+
+sessionInfo()
+
+writeLines(
+  capture.output(sessionInfo()),
+  "sessionInfo.txt"
+)
+```
