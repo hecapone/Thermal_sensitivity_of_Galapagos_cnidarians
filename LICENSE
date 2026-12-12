@@ -1,0 +1,34 @@
+
+Licensing
+
+This repository contains research data, analytical code, statistical outputs,
+and documentation associated with the manuscript:
+
+"Steep thermal sensitivity coexists with sustained respiration under acute
+warming in Galápagos octocorals"
+
+The repository materials are licensed as follows:
+
+1. Original analytical code
+
+The original R analytical code is licensed under the MIT License.
+See LICENSE-CODE for the full license text.
+
+2. Research data and documentation
+
+The research datasets, statistical outputs, original analytical figures,
+and repository documentation are licensed under the Creative Commons
+Attribution 4.0 International License (CC BY 4.0).
+See LICENSE-DATA for the license information.
+
+3. Third-party materials
+
+Third-party software, externally sourced materials, and separately licensed
+species illustrations are excluded from these licenses and remain subject
+to their respective copyright and licensing terms.
+
+4. Citation
+
+Users of the data or analytical code are requested to cite the associated
+manuscript and research repository. Citation information is provided in
+CITATION.cff and README.md.
