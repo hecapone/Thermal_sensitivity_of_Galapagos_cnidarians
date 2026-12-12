@@ -1,0 +1,40 @@
+
+cff-version: 1.2.0
+message: "If you use these data or analytical code, please cite this repository and the associated manuscript."
+title: "Steep thermal sensitivity coexists with sustained respiration under acute warming in Galápagos octocorals"
+type: software
+authors:
+  - family-names: Capone
+    given-names: Haley E.
+  - family-names: Silva
+    given-names: Isabel
+  - family-names: Brandt
+    given-names: Margarita
+  - family-names: Bruno
+    given-names: John F.
+repository-code: "https://github.com/hecapone/Thermal_sensitivity_of_Galapagos_cnidarians"
+abstract: "Experimental data, R analysis code, statistical outputs, and reproducibility documentation associated with a study of thermal sensitivity and dark respiration in four Galápagos ahermatypic cnidarians."
+keywords:
+  - thermal sensitivity
+  - respiration
+  - activation energy
+  - Q10
+  - octocorals
+  - cnidarians
+  - Galápagos
+  - upwelling
+  - thermal performance
+  - climatic variability hypothesis
+preferred-citation:
+  type: article
+  title: "Steep thermal sensitivity coexists with sustained respiration under acute warming in Galápagos octocorals"
+  authors:
+    - family-names: Capone
+      given-names: Haley E.
+    - family-names: Silva
+      given-names: Isabel
+    - family-names: Brandt
+      given-names: Margarita
+    - family-names: Bruno
+      given-names: John F.
+  journal: "Marine Ecology Progress Series"
